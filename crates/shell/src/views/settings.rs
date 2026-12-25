@@ -116,6 +116,28 @@ impl List<'_, '_, '_> {
         }
         Some(r)
     }
+    /// A small developer card: who made Ledge, and where to find him.
+    /// Small on purpose: a mark, a name, a line, three small buttons.
+    fn developer_card(&mut self) {
+        let r = self.a.cut_top(92.0).inset(0.0, 3.0);
+        if self.dry {
+            return;
+        }
+        let c = self.ui.c;
+        let ui = &mut *self.ui;
+        ui.p.fill(r, ROW_RADIUS, c.card);
+        let orb = rect(r.x + 16.0, r.y + 16.0, 44.0, 44.0);
+        ui.p.fill(orb, 22.0, c.accent);
+        ui.center("Y", orb, 19.0, 600, c.on_accent);
+        ui.text("Yasir · devxyasir", rect(r.x + 72.0, r.y + 14.0, r.w - 88.0, 22.0), 14.5, 600, c.text);
+        ui.text(tr("AI Engineer | AI Security Researcher"), rect(r.x + 72.0, r.y + 37.0, r.w - 88.0, 18.0), 12.0, 400, c.dim);
+        let mut x = r.x + 72.0;
+        for (label, url) in [("GitHub", "https://github.com/devxyasir"), (tr("Portfolio"), "https://devxyasir.com"), (tr("Contact"), "https://devxyasir.com")] {
+            let w = ui.p.measure(label, 12.5, 600) + 26.0;
+            ui.button(rect(x, r.y + 60.0, w, 26.0), None, label, Kind::Normal, Act::Url(url.into()));
+            x += w + 8.0;
+        }
+    }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config)) {
         self.switch(title, sub, on, Act::Set(Rc::new(f)));
     }
@@ -564,12 +586,7 @@ fn rows(l: &mut List, p: Page) {
             }
             l.button(tr("All releases"), "github.com/devxyasir/Ledge", tr("Open"), Act::Url("https://github.com/devxyasir/Ledge/releases".into()));
             l.section(tr("Developer"));
-            l.note(tr(
-                "Ledge is made by Yasir (devxyasir), an AI engineer building AI security tools. It is a fork of Smooth by fursonek, kept under the same licence, with thanks to the original author.",
-            ));
-            l.button("Yasir · devxyasir", tr("AI Engineer | AI Security Researcher"), "GitHub", Act::Url("https://github.com/devxyasir".into()));
-            l.button(tr("Portfolio"), "devxyasir.com", tr("Open"), Act::Url("https://devxyasir.com".into()));
-            l.button(tr("Contact"), tr("Questions, ideas and bug reports"), tr("Contact"), Act::Url("https://devxyasir.com".into()));
+            l.developer_card();
             l.button(tr("Source code"), "github.com/devxyasir/Ledge", tr("Open"), Act::Url("https://github.com/devxyasir/Ledge".into()));
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
