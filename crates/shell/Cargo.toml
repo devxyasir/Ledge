@@ -1,0 +1,25 @@
+[package]
+name = "ledge-shell"
+description = "A shell for Windows 11: a floating bar of glass islands and a pill that turns into whatever you need"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ledge"
+path = "src/main.rs"
+
+[dependencies]
+ledge-core.workspace = true
+ledge-motion.workspace = true
+ledge-compose.workspace = true
+ledge-platform.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

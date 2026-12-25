@@ -1,0 +1,240 @@
+//! The assistant at work: sending, approvals, tools and the microphone.
+//! The model proposes; `ledge_core::agent::decide` and the user dispose.
+use crate::app::App;
+use crate::jobs;
+use crate::state::*;
+use crate::views::topic;
+use ledge_core::agent::{decide, wake_command, Decision, Reply, ToolCall, Voice};
+use ledge_core::edit::TextBox;
+use ledge_core::i18n::tr;
+use ledge_platform::{creds, mic, util, wins};
+
+impl App {
+    pub fn agent_send(&mut self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() || self.st.agent_busy {
+            return;
+        }
+        if !self.st.cfg.agent.enabled {
+            self.st.chat.push((true, text));
+            self.st.chat.push((false, tr("I am switched off. Turn me on in Settings, under AI agent, and add your model and key.").into()));
+            self.dirty |= topic::AGENT;
+            return;
+        }
+        self.st.chat.push((true, text));
+        self.st.agent_busy = true;
+        self.st.agent_status = tr("Thinking…").into();
+        self.dirty |= topic::AGENT;
+        jobs::agent_chat(&self.link, self.st.cfg.agent.clone(), self.st.chat.clone());
+    }
+
+    pub fn agent_reply(&mut self, out: Result<Reply, String>) {
+        self.st.agent_busy = false;
+        self.st.agent_status.clear();
+        match out {
+            Err(e) => self.st.chat.push((false, e)),
+            Ok(reply) => {
+                if !reply.text.is_empty() {
+                    crate::jobs::speak(&self.st.cfg.agent, reply.text.clone());
+                    self.st.chat.push((false, reply.text));
+                }
+                if let Some(call) = reply.call {
+                    match decide(&self.st.cfg.agent, &call) {
+                        Decision::Allow => self.agent_tool(call),
+                        Decision::Ask => {
+                            self.st.agent_pending = Some(call);
+                            self.open(What::Agent, None, None);
+                        }
+                        Decision::Deny => {
+                            self.st.chat.push((false, format!("{}: {}", tr("I am not allowed to do that"), call.describe())));
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty |= topic::AGENT;
+    }
+
+    pub fn agent_approve(&mut self, yes: bool) {
+        let Some(call) = self.st.agent_pending.take() else { return };
+        if yes {
+            self.agent_tool(call);
+        } else {
+            self.st.chat.push((false, tr("All right, I will not do that.").into()));
+        }
+        self.dirty |= topic::AGENT;
+    }
+
+    /// Do the one thing that was allowed, and say plainly what happened.
+    fn agent_tool(&mut self, call: ToolCall) {
+        let done = match call.name.as_str() {
+            "open_app" => {
+                let want = call.arg.to_lowercase();
+                match self.st.apps.iter().find(|a| a.name.to_lowercase() == want).or_else(|| self.st.apps.iter().find(|a| a.name.to_lowercase().contains(&want))) {
+                    Some(app) => {
+                        let (id, name) = (app.id.clone(), app.name.clone());
+                        self.expect();
+                        util::thread("launch", move || {
+                            ledge_platform::apps::launch(&id, false);
+                        });
+                        format!("{} {name}.", tr("Opening"))
+                    }
+                    None => format!("{} \u{201c}{}\u{201d}.", tr("I cannot find an app called"), call.arg),
+                }
+            }
+            "focus_window" => {
+                let want = call.arg.to_lowercase();
+                match self.st.wins.iter().find(|w| w.title.to_lowercase().contains(&want)) {
+                    Some(w) => {
+                        wins::activate(w.hwnd);
+                        format!("{} \u{201c}{}\u{201d}.", tr("Here is"), w.title)
+                    }
+                    None => format!("{} \u{201c}{}\u{201d}.", tr("No open window matches"), call.arg),
+                }
+            }
+            "open_link" => {
+                util::open(&call.arg);
+                format!("{} {}", tr("Opening"), call.arg)
+            }
+            "show_desktop" => {
+                self.act(Act::ShowDesktop, crate::acts::At { monitor: self.st.monitor, slot: crate::overlay::Slot::Pop, from: ledge_core::rect(0.0, 0.0, 0.0, 0.0), x: 0.0, y: 0.0 });
+                tr("Desktop shown. Ask again to bring everything back.").into()
+            }
+            "timer" => {
+                let minutes: i64 = call.arg.parse().unwrap_or(0);
+                self.st.timer = Some(Timer { total: minutes * 60, ends: std::time::Instant::now() + std::time::Duration::from_secs((minutes * 60) as u64), paused: None, focus: false });
+                self.dirty |= topic::TIMER;
+                format!("{} {} {}.", tr("Timer set for"), minutes, tr("minutes"))
+            }
+            _ => tr("I am not allowed to do that").into(),
+        };
+        self.st.chat.push((false, done));
+        self.dirty |= topic::AGENT;
+    }
+
+    /// The mic button in the panel.
+    pub fn agent_mic(&mut self) {
+        let cfg = self.st.cfg.agent.clone();
+        if cfg.voice == Voice::Off {
+            self.st.chat.push((false, tr("Voice is off. Choose how I should listen in Settings, under AI agent.").into()));
+            self.dirty |= topic::AGENT;
+            return;
+        }
+        if !cfg.mic_on {
+            self.set(|c| c.agent.mic_on = true);
+            return;
+        }
+        if cfg.voice == Voice::PushToTalk {
+            self.sync_mic();
+            if let Some(m) = &self.mic {
+                m.send(mic::Cmd::Record);
+            }
+        } else {
+            // Listening modes: the button is the off switch, always within reach.
+            self.set(|c| c.agent.mic_on = false);
+        }
+    }
+
+    /// Start or stop the microphone so it matches the settings exactly. Called after
+    /// every settings change; off means the device is closed, not just ignored.
+    pub fn sync_mic(&mut self) {
+        let cfg = &self.st.cfg.agent;
+        let want = cfg.enabled && cfg.mic_on && cfg.voice != Voice::Off;
+        match (&self.mic, want) {
+            (None, true) => {
+                self.mic = Some(mic::start(self.link.post(jobs::Msg::Voice), cfg.voice, cfg.sensitivity, cfg.silence_ms));
+            }
+            (Some(m), true) => m.send(mic::Cmd::Tune { voice: cfg.voice, sensitivity: cfg.sensitivity, silence_ms: cfg.silence_ms }),
+            (Some(m), false) => {
+                m.send(mic::Cmd::Stop);
+                self.mic = None;
+                self.st.agent_status.clear();
+                self.dirty |= topic::AGENT;
+            }
+            (None, false) => {}
+        }
+    }
+
+    pub fn voice_event(&mut self, e: mic::Event) {
+        match e {
+            mic::Event::Listening => {
+                self.st.agent_status = match self.st.cfg.agent.voice {
+                    Voice::WakeWord => format!("{} \u{201c}{}\u{201d}\u{2026}", tr("Listening for"), self.st.cfg.agent.wake_word),
+                    Voice::Always => tr("Listening…").into(),
+                    _ => String::new(),
+                };
+            }
+            mic::Event::Speaking => self.st.agent_status = tr("Listening to you…").into(),
+            mic::Event::Utterance(wav) => {
+                self.st.agent_status = tr("Turning speech into text…").into();
+                jobs::transcribe(&self.link, self.st.cfg.agent.clone(), wav);
+            }
+            mic::Event::Stopped => {
+                self.mic = None;
+                if !self.st.agent_busy {
+                    self.st.agent_status.clear();
+                }
+            }
+            mic::Event::Failed(why) => {
+                self.mic = None;
+                self.st.agent_status.clear();
+                self.st.chat.push((false, why));
+                self.open(What::Agent, None, None);
+            }
+        }
+        self.dirty |= topic::AGENT;
+    }
+
+    pub fn transcript(&mut self, out: Result<String, String>) {
+        self.st.agent_status.clear();
+        match out {
+            Err(e) => {
+                self.st.chat.push((false, e));
+                self.dirty |= topic::AGENT;
+            }
+            Ok(text) => {
+                let cfg = self.st.cfg.agent.clone();
+                let command = match cfg.voice {
+                    Voice::WakeWord => wake_command(&cfg.wake_word, &text).map(|c| c.to_string()),
+                    _ => Some(text),
+                };
+                match command {
+                    Some(c) if !c.is_empty() => {
+                        self.open(What::Agent, None, None);
+                        self.agent_send(c);
+                    }
+                    _ => {
+                        // Not called by name: it was not for us, and nothing is kept.
+                        self.st.agent_status = format!("{} \u{201c}{}\u{201d}\u{2026}", tr("Listening for"), cfg.wake_word);
+                        self.dirty |= topic::AGENT;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Save what was typed in the agent settings fields. The key goes to the Windows
+    /// credential store and the field is emptied at once.
+    pub fn agent_commit(&mut self, f: Field) {
+        let t = self.st.draft(f).trim().to_string();
+        match f {
+            Field::AgentUrl => self.set(|c| c.agent.base_url = t),
+            Field::AgentModel => self.set(|c| c.agent.model = t),
+            Field::AgentWake => self.set(|c| c.agent.wake_word = t),
+            Field::AgentStt => self.set(|c| c.agent.stt_cmd = t),
+            Field::AgentTts => self.set(|c| c.agent.tts_cmd = t),
+            Field::AgentKey if !t.is_empty() => {
+                match creds::save_key(&t) {
+                    Ok(()) => {
+                        self.st.agent_key_saved = true;
+                        self.say(tr("API key saved"), tr("It is in the Windows credential store, not in the settings file."));
+                    }
+                    Err(e) => self.say(tr("The key could not be saved"), &e.message()),
+                }
+                self.st.drafts.insert(Field::AgentKey, TextBox::default());
+            }
+            _ => {}
+        }
+        self.dirty |= topic::VIEW;
+    }
+}
