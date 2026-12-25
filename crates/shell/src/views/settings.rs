@@ -426,7 +426,10 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("May bring windows to the front"), "", cfg.agent.allow_focus, |c| c.agent.allow_focus ^= true);
             l.toggle(tr("May open https links"), "", cfg.agent.allow_link, |c| c.agent.allow_link ^= true);
             l.toggle(tr("May start timers"), "", cfg.agent.allow_timer, |c| c.agent.allow_timer ^= true);
-            l.note(tr("Deleting, sending, paying, installing and running commands are never allowed in this version, in either mode."));
+            l.toggle(tr("May use files"), tr("Read, write and move files, only inside the approved folders"), cfg.agent.allow_files, |c| c.agent.allow_files ^= true);
+            l.field(tr("Approved folders"), tr("Separated by ; Empty means Documents, Desktop and Downloads"), Field::AgentFolders, "C:\\Users\\You\\Documents");
+            l.toggle(tr("May run commands"), tr("One program with arguments, never a shell string. Shells ask in both modes"), cfg.agent.allow_commands, |c| c.agent.allow_commands ^= true);
+            l.note(tr("Deleting, sending, paying and installing are never allowed, in either mode. The agent is part of Ledge itself; there is no separate program."));
             l.section(tr("Coding agents"));
             l.note(tr("Ledge watches Claude Code, OpenCode and Antigravity through the files they write on this PC. No port is opened and nothing is sent anywhere. Who is working, who needs you and who is done shows in the pill and the assistant overview."));
             match &st.agents {

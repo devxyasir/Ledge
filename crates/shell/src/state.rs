@@ -123,6 +123,7 @@ pub enum Field {
     AgentWake,
     AgentStt,
     AgentTts,
+    AgentFolders,
 }
 
 #[derive(Clone, Debug, PartialEq)]
