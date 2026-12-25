@@ -1573,6 +1573,7 @@ impl App {
                     (Field::AgentWake, &c.agent.wake_word),
                     (Field::AgentStt, &c.agent.stt_cmd),
                     (Field::AgentTts, &c.agent.tts_cmd),
+                    (Field::AgentFolders, &c.agent.folders),
                 ] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
