@@ -114,12 +114,16 @@ that ends a command are adjustable. Speech is turned into text by your provider,
 offers that (OpenAI or a custom endpoint; DeepSeek, for example, does not). In wake-word and always modes, speech
 is sent to that provider to be written down; tap-to-talk sends only what you record. Nothing is stored on this PC.
 
-**A separate agent program.** Beside the shell there is `ledge-agent`, an optional second program built around a
-policy engine: typed tools only, no free shell. In **Ask mode** (the default) every tool call waits for your yes
-to the exact program, arguments and folder, with “allow this exact command for this session” as an option. In
-**Full mode** enabled tools run inside approved folders for 30 minutes, then it returns to Ask by itself; shells
-and scripts, and anything steered by text read from outside, still ask. Destructive actions and changing its own
-mode, grants, policy or log are denied outright. Every call is written to a local history you can read.
+**One program, agent inside.** The agent is part of Ledge itself, built around a policy engine: typed tools
+only, no free shell. It can list windows, show system information, search file names, open apps and folders,
+set volume and brightness, keep a list, and, only when you switch them on, use files inside approved folders
+and run one program with arguments. In **Ask mode** (the default) every tool call waits for your yes to the
+exact action. In **Full mode** enabled tools run; shells and scripts still ask. Deleting, sending, paying
+and installing are denied outright.
+
+**Voice in your language.** English, Roman Urdu, Urdu and Hindi, for listening and replies, and replies can
+be spoken aloud. Small fast local models can do it all on this PC: whisper.cpp small multilingual for
+listening and Kokoro-82M for speaking; without them, the provider listens and the Windows voice speaks.
 
 ## Your taskbar always comes back
 

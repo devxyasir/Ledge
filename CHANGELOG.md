@@ -12,7 +12,7 @@ those who use Ledge: what they will notice, in plain words.
 - A thin line in the far corner shows the desktop, like the Windows taskbar. Click again to bring everything back. It has a tooltip, keyboard focus and a screen reader name, hides with the bar, and can be switched off in Settings.
 - An assistant inside Ledge, with a model you choose: DeepSeek, OpenAI, OpenRouter, a local Ollama, or your own endpoint. The key stays in the Windows credential store. It asks before it acts; deleting, sending, paying and installing are never allowed.
 - Voice: tap to talk, wake word, or always listening, with a separate microphone switch. English, Roman Urdu, Urdu and Hindi, for listening and replies. Replies can be spoken aloud. Local whisper.cpp and Kokoro models can do the listening and speaking on this PC.
-- A separate ledge-agent program with its own policy: Ask mode first, Full mode for 30 minutes, typed tools only, no free shell.
+- The agent is part of Ledge itself, one program: Ask mode first, Full mode, typed tools only, file and command tools behind switches and approved folders, no free shell.
 - Recent files are clear cards with their folder. Win+V is its own floating card and the bar keeps its size.
 - Updates come from devxyasir/Ledge. Notify and install on click, install automatically when idle, or off. About shows the version, last check, release notes, and the developer.
 

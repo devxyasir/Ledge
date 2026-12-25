@@ -137,6 +137,12 @@ pub struct AgentCfg {
     pub allow_focus: bool,
     pub allow_link: bool,
     pub allow_timer: bool,
+    /// File tools: read, write and move inside the approved folders.
+    pub allow_files: bool,
+    /// Typed commands: a program plus arguments, never a shell string.
+    pub allow_commands: bool,
+    /// Approved folders for file tools, separated by ;
+    pub folders: String,
     /// Language for listening and replies.
     pub lang: Lang,
     /// Speak replies aloud.
@@ -166,6 +172,9 @@ impl Default for AgentCfg {
             allow_focus: true,
             allow_link: true,
             allow_timer: true,
+            allow_files: false,
+            allow_commands: false,
+            folders: String::new(),
             lang: Lang::English,
             speak_replies: false,
             stt_cmd: String::new(),
@@ -229,6 +238,8 @@ pub struct ToolCall {
     pub name: String,
     /// The one argument that matters: an app name, a window title, an address, minutes.
     pub arg: String,
+    /// Extra arguments: file text, a destination, command arguments.
+    pub argv: Vec<String>,
 }
 impl ToolCall {
     /// What the approval card says, exactly.
@@ -239,6 +250,17 @@ impl ToolCall {
             "open_link" => format!("Open {}", self.arg),
             "show_desktop" => "Show the desktop".into(),
             "timer" => format!("Start a timer for {} minutes", self.arg),
+            "list_windows" => "List the open windows".into(),
+            "system_info" => "Show processor, memory and disk".into(),
+            "search_file_names" => format!("Search file names for {}", self.arg),
+            "open_folder" => format!("Open the folder {}", self.arg),
+            "set_volume" => format!("Set the volume to {}%", self.arg),
+            "set_brightness" => format!("Set the brightness to {}%", self.arg),
+            "todo" => format!("Add to your list: {}", self.arg),
+            "read_file" => format!("Read the file {}", self.arg),
+            "write_file" => format!("Write {} characters to {}", self.argv.join(" ").chars().count(), self.arg),
+            "move_file" => format!("Move {} to {}", self.arg, self.argv.first().cloned().unwrap_or_default()),
+            "run_command" => format!("Run {} {}", self.arg, self.argv.join(" ")),
             other => format!("{other}: {}", self.arg),
         }
     }
@@ -254,6 +276,18 @@ pub enum Decision {
 /// The policy. The model proposes; this and the user decide. Anything unknown, and
 /// anything that deletes, sends, pays, installs or needs administrator rights, is
 /// denied outright in this version, in both modes.
+/// Is this path inside one of the approved folders? With no folders named,
+/// Documents, Desktop and Downloads under the user profile.
+pub fn inside_folders(cfg: &AgentCfg, path: &str) -> bool {
+    let folders: Vec<String> = if cfg.folders.trim().is_empty() {
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        ["Documents", "Desktop", "Downloads"].iter().map(|d| format!("{home}\\{d}")).collect()
+    } else {
+        cfg.folders.split(';').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect()
+    };
+    crate::policy::inside_any(&folders, path)
+}
+
 pub fn decide(cfg: &AgentCfg, call: &ToolCall) -> Decision {
     if !cfg.enabled {
         return Decision::Deny;
@@ -263,11 +297,19 @@ pub fn decide(cfg: &AgentCfg, call: &ToolCall) -> Decision {
         "focus_window" => cfg.allow_focus,
         "open_link" => cfg.allow_link && call.arg.starts_with("https://"),
         "timer" => cfg.allow_timer && call.arg.parse::<i64>().is_ok_and(|m| (1..=600).contains(&m)),
-        "show_desktop" => true,
+        "show_desktop" | "list_windows" | "system_info" | "search_file_names" | "todo" => true,
+        "open_folder" => cfg.allow_files,
+        "set_volume" | "set_brightness" => call.arg.parse::<i64>().is_ok_and(|m| (0..=100).contains(&m)),
+        "read_file" | "write_file" | "move_file" => cfg.allow_files && inside_folders(cfg, &call.arg),
+        "run_command" => cfg.allow_commands && !call.arg.is_empty(),
         _ => return Decision::Deny,
     };
     if !enabled {
         return Decision::Deny;
+    }
+    // Shells and scripts ask in both modes, exactly as the policy engine says.
+    if call.name == "run_command" && crate::policy::is_shell(&call.arg) {
+        return Decision::Ask;
     }
     match cfg.mode {
         Mode::Ask => Decision::Ask,
@@ -300,6 +342,21 @@ pub fn tools(cfg: &AgentCfg) -> serde_json::Value {
     }
     if cfg.allow_timer {
         add("timer", "Start a timer", "minutes", "integer");
+    }
+    add("list_windows", "List the open windows", "query", "string");
+    add("system_info", "Processor, memory and disk of this PC", "query", "string");
+    add("search_file_names", "Search file names in Documents, Desktop and Downloads", "query", "string");
+    add("set_volume", "Set the volume, 0 to 100", "level", "integer");
+    add("set_brightness", "Set the brightness, 0 to 100", "level", "integer");
+    add("todo", "Add a note to the user's list", "todo", "string");
+    if cfg.allow_files {
+        add("open_folder", "Open a folder", "path", "string");
+        add("read_file", "Read a text file inside the approved folders", "path", "string");
+        v.push(serde_json::json!({"type":"function","function":{"name":"write_file","description":"Write text to a file inside the approved folders","parameters":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"]}}}));
+        v.push(serde_json::json!({"type":"function","function":{"name":"move_file","description":"Move a file inside the approved folders","parameters":{"type":"object","properties":{"path":{"type":"string"},"to":{"type":"string"}},"required":["path","to"]}}}));
+    }
+    if cfg.allow_commands {
+        v.push(serde_json::json!({"type":"function","function":{"name":"run_command","description":"Run one program with arguments. Never a shell string.","parameters":{"type":"object","properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["program"]}}}));
     }
     v.push(serde_json::json!({
         "type": "function",
@@ -348,7 +405,16 @@ pub fn reply(body: &str) -> Result<Reply, String> {
     let call = msg.pointer("/tool_calls/0/function").and_then(|f| {
         let name = f.get("name")?.as_str()?.to_string();
         let args: serde_json::Value = f.get("arguments").and_then(|a| a.as_str()).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-        let arg = ["name", "title", "url", "minutes"]
+        let argv: Vec<String> = ["text", "to", "args"]
+            .iter()
+            .filter_map(|k| args.get(k))
+            .flat_map(|a| match a {
+                serde_json::Value::Array(v) => v.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect::<Vec<_>>(),
+                serde_json::Value::String(s) => vec![s.clone()],
+                other => vec![other.to_string()],
+            })
+            .collect();
+        let arg = ["name", "title", "url", "minutes", "path", "program", "query", "level", "todo"]
             .iter()
             .find_map(|k| args.get(k))
             .map(|a| match a {
@@ -356,7 +422,7 @@ pub fn reply(body: &str) -> Result<Reply, String> {
                 other => other.to_string(),
             })
             .unwrap_or_default();
-        Some(ToolCall { name, arg })
+        Some(ToolCall { name, arg, argv })
     });
     if text.is_empty() && call.is_none() {
         return Err("The model sent an empty answer".into());
@@ -459,7 +525,7 @@ mod tests {
     }
     #[test]
     fn policy_asks_denies_and_allows() {
-        let open = ToolCall { name: "open_app".into(), arg: "Chrome".into() };
+        let open = ToolCall { name: "open_app".into(), arg: "Chrome".into(), argv: vec![] };
         assert_eq!(decide(&cfg(), &open), Decision::Ask, "Ask is the default");
         let mut full = cfg();
         full.mode = Mode::Full;
@@ -467,13 +533,13 @@ mod tests {
         full.allow_open_app = false;
         assert_eq!(decide(&full, &open), Decision::Deny, "a switched-off tool never runs");
         for bad in ["run_command", "delete_file", "send_email", "pay", "install"] {
-            assert_eq!(decide(&full, &ToolCall { name: bad.into(), arg: "x".into() }), Decision::Deny, "{bad}");
+            assert_eq!(decide(&full, &ToolCall { name: bad.into(), arg: "x".into(), argv: vec![] }), Decision::Deny, "{bad}");
         }
-        let link = |u: &str| ToolCall { name: "open_link".into(), arg: u.into() };
+        let link = |u: &str| ToolCall { name: "open_link".into(), arg: u.into(), argv: vec![] };
         assert_eq!(decide(&full, &link("https://example.com")), Decision::Allow);
         assert_eq!(decide(&full, &link("http://example.com")), Decision::Deny);
         assert_eq!(decide(&full, &link("file:///C:/secret")), Decision::Deny);
-        let timer = |m: &str| ToolCall { name: "timer".into(), arg: m.into() };
+        let timer = |m: &str| ToolCall { name: "timer".into(), arg: m.into(), argv: vec![] };
         assert_eq!(decide(&full, &timer("10")), Decision::Allow);
         assert_eq!(decide(&full, &timer("0")), Decision::Deny);
         assert_eq!(decide(&AgentCfg::default(), &open), Decision::Deny, "off means off");
@@ -483,7 +549,7 @@ mod tests {
         let r = reply(r#"{"choices":[{"message":{"content":"Hello!"}}]}"#).unwrap();
         assert_eq!((r.text.as_str(), r.call), ("Hello!", None));
         let r = reply(r#"{"choices":[{"message":{"content":null,"tool_calls":[{"function":{"name":"open_app","arguments":"{\"name\":\"Chrome\"}"}}]}}]}"#).unwrap();
-        assert_eq!(r.call, Some(ToolCall { name: "open_app".into(), arg: "Chrome".into() }));
+        assert_eq!(r.call, Some(ToolCall { name: "open_app".into(), arg: "Chrome".into(), argv: vec![] }));
         let r = reply(r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"timer","arguments":"{\"minutes\":10}"}}]}}]}"#).unwrap();
         assert_eq!(r.call.unwrap().arg, "10");
         assert!(reply("not json").is_err());
