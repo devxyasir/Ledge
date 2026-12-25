@@ -192,8 +192,8 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
-        // Another repository, including the original Smooth one, is not ours.
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth/releases/download/v0.3.0/ledge.exe".into()), None);
+        // Another repository, including the original upstream one, is not ours.
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/someone/else/releases/download/v0.3.0/ledge.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/devxyasir/Ledge-fork/releases/download/v0.3.0/ledge.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/devxyasir/Ledge/releases/download/v0.3.0/ledge.exe".into()), None);
         // The old asset name is not accepted either; ledge.exe never changes.

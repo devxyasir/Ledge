@@ -521,7 +521,7 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::time::Duration;
         use windows::Win32::System::Threading::SetEvent;
-        let dir = std::env::temp_dir().join(format!("smooth-apps-watch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ledge-apps-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stop = unsafe { CreateEventW(None, true, false, None) }.unwrap();

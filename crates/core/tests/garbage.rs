@@ -74,7 +74,7 @@ fn network_answers() {
 fn releases() {
     feed(
         &[
-            r##"{"tag_name":"v0.3.0","html_url":"https://github.com/fursonek/smooth/releases/tag/v0.3.0","body":"Hi\n## New\n- **a** [b](c) `d`\n  e","assets":[{"name":"ledge.exe","size":3000000,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","url":"https://api.github.com/repos/fursonek/smooth/releases/assets/1","browser_download_url":"https://github.com/fursonek/smooth/releases/download/v0.3.0/ledge.exe"}]}"##,
+            r##"{"tag_name":"v0.3.0","html_url":"https://github.com/someone/else/releases/tag/v0.3.0","body":"Hi\n## New\n- **a** [b](c) `d`\n  e","assets":[{"name":"ledge.exe","size":3000000,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","url":"https://api.github.com/repos/someone/else/releases/assets/1","browser_download_url":"https://github.com/someone/else/releases/download/v0.3.0/ledge.exe"}]}"##,
         ],
         |t| drop(release::read(t)),
     );
@@ -127,7 +127,7 @@ fn typed_text() {
 }
 
 fn toml_of(c: &config::Config) -> String {
-    let p = std::env::temp_dir().join(format!("smooth-garbage-{}.toml", std::process::id()));
+    let p = std::env::temp_dir().join(format!("ledge-garbage-{}.toml", std::process::id()));
     c.save(&p).unwrap();
     let t = std::fs::read_to_string(&p).unwrap();
     let _ = std::fs::remove_file(p);

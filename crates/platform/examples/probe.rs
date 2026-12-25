@@ -103,7 +103,7 @@ fn main() {
                 wait(2500);
             }
             "files" => {
-                for q in ["smooth", "zdj", "pdf"] {
+                for q in ["ledge", "zdj", "pdf"] {
                     let t = Instant::now();
                     let r = files::search(q, 8);
                     println!("{q}: {:?} in {:?}", r.map(|v| v.len()), t.elapsed());
