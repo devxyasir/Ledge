@@ -1,0 +1,52 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag, the program and the changelog agree
+        run: |
+          v="${TAG#v}"
+          grep -qx "version = \"$v\"" Cargo.toml
+          awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p ledge-shell
+      - name: It says what it should
+        run: test "$(target/release/ledge.exe --version | tr -d '\r')" = "Ledge ${TAG#v}"
+      # Sign with minisign when the secret is set. The private key lives only
+      # in GitHub Actions secrets; the public key is embedded in the app.
+      - name: Sign the release
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -n "$MINISIGN_SECRET_KEY" ]; then
+            printf '%s' "$MINISIGN_SECRET_KEY" > minisign.key
+            curl -sL https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-win64.zip -o minisign.zip
+            unzip -o minisign.zip
+            printf '%s\n' "$MINISIGN_PASSWORD" | ./minisign-win64/minisign.exe -S -s minisign.key -m target/release/ledge.exe -x target/release/ledge.exe.minisig
+            rm -f minisign.key
+          else
+            echo "No signing secret set; publishing unsigned (SHA-256 still checked by the updater)"
+          fi
+      # Running copies look for a file of this name, and compare it with the sum GitHub keeps.
+      # The asset name ledge.exe never changes after the first release.
+      - run: |
+          assets="target/release/ledge.exe"
+          [ -f target/release/ledge.exe.minisig ] && assets="$assets target/release/ledge.exe.minisig"
+          gh release create "$TAG" $assets --verify-tag --title "Ledge ${TAG#v}" --notes-file notes.md
