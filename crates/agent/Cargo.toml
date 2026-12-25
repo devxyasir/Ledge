@@ -1,0 +1,18 @@
+[package]
+name = "ledge-agent"
+description = "Ledge's optional assistant: typed tools under a policy, Ask mode first"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ledge-agent"
+path = "src/main.rs"
+
+[dependencies]
+ledge-core.workspace = true
+ledge-platform.workspace = true
+serde_json.workspace = true
+windows.workspace = true
