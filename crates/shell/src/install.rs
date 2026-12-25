@@ -207,7 +207,7 @@ pub fn claude_setup() -> Result<(), String> {
             let _ = std::fs::remove_file(earlier_line());
         }
     }
-    let copy = p.with_extension("json.before-smooth");
+    let copy = p.with_extension("json.before-ledge");
     if p.exists() && !copy.exists() {
         std::fs::copy(&p, &copy).map_err(|e| e.to_string())?;
     }

@@ -534,7 +534,7 @@ pub fn transcribe(link: &Link, cfg: ledge_core::agent::AgentCfg, wav: Vec<u8>) {
                 return Err(tr("This provider does not turn speech into text. Use OpenAI or a custom endpoint for voice, or type instead.").to_string());
             }
             let key = agent_key(&cfg);
-            let boundary = "smooth-voice-boundary";
+            let boundary = "ledge-voice-boundary";
             let mut body = Vec::new();
             body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n").as_bytes());
             body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{}\r\n", cfg.lang.code()).as_bytes());
