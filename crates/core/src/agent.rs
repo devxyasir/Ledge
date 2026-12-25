@@ -559,10 +559,10 @@ mod tests {
     }
     #[test]
     fn the_wake_word_must_lead() {
-        assert_eq!(wake_command("Smooth", "Smooth, open Chrome"), Some("open Chrome"));
-        assert_eq!(wake_command("smooth", "hey smooth open chrome"), Some("open chrome"));
-        assert_eq!(wake_command("Smooth", "I was talking about smooth jazz and then some more words"), None);
-        assert_eq!(wake_command("Smooth", "open Chrome"), None);
+        assert_eq!(wake_command("Ledge", "Ledge, open Chrome"), Some("open Chrome"));
+        assert_eq!(wake_command("ledge", "hey ledge open chrome"), Some("open chrome"));
+        assert_eq!(wake_command("Ledge", "I was talking about ledge jazz and then some more words"), None);
+        assert_eq!(wake_command("Ledge", "open Chrome"), None);
         assert_eq!(wake_command("", "open Chrome"), None);
     }
     #[test]

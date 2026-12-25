@@ -7,7 +7,7 @@ those who use Ledge: what they will notice, in plain words.
 
 ### New
 
-- Ledge is the new name. It is a fork of Smooth by fursonek, under the same GPL-3.0 licence, with thanks to the original author.
+- Ledge is the new name. It is a under the GPL-3.0 licence.
 - Window previews are clear now: bigger named cards that stay in place, the window in front is marked, minimised windows say so, and browser windows carry their browser name.
 - A thin line in the far corner shows the desktop, like the Windows taskbar. Click again to bring everything back. It has a tooltip, keyboard focus and a screen reader name, hides with the bar, and can be switched off in Settings.
 - An assistant inside Ledge, with a model you choose: DeepSeek, OpenAI, OpenRouter, a local Ollama, or your own endpoint. The key stays in the Windows credential store. It asks before it acts; deleting, sending, paying and installing are never allowed.
@@ -25,7 +25,7 @@ those who use Ledge: what they will notice, in plain words.
 - Icons of programs in the background stay in the list. Some of them, Proton VPN for one, were gone after a moment.
 - Windows of programs that run as administrator come back when you click them on the bar.
 - Pins keep the order they have on the Windows taskbar, also when some of the programs are open already.
-- Smooth no longer closes right after its start on some versions of Windows when there are a few notifications.
+- Ledge no longer closes right after its start on some versions of Windows when there are a few notifications.
 - The bar no longer waits for the Windows taskbar to answer. That could make it hang, most of all on older versions of Windows 11.
 - Events that repeat every month show all their dates, and "the second Tuesday" or "the last working day" are understood.
 
@@ -77,7 +77,7 @@ The first version to download, and the first that can replace itself with the ne
 
 ### New
 
-- Smooth looks for new versions. The pill says when there is one, a click shows what is new, and one more click brings it. If the
+- Ledge looks for new versions. The pill says when there is one, a click shows what is new, and one more click brings it. If the
   new version does not start, the old one takes its place again.
 - Windows can be moved by dragging their preview out of the bar, also to another screen.
 - The agents of T3 Code can speak up in the pill when they need an answer. It is off until you switch it on under Notifications.

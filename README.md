@@ -244,10 +244,9 @@ and AI security.
 - Portfolio: [devxyasir.com](https://devxyasir.com)
 - This project: [github.com/devxyasir/Ledge](https://github.com/devxyasir/Ledge)
 
-## Licence and credit
+## Licence
 
-Ledge is a fork of [Smooth](https://github.com/fursonek/smooth) by **fursonek**, and builds on that work with
-thanks. The program is free software under the [GNU GPL, version 3](LICENSE). `motion`, `shapes` and `compose`
+The program is free software under the [GNU GPL, version 3](LICENSE). `motion`, `shapes` and `compose`
 can be used in anything, under MIT or Apache 2.0. Weather data by [Open-Meteo](https://open-meteo.com), CC BY 4.0.
 
 Ledge is an independent project, not affiliated with or endorsed by Microsoft. Windows is a trademark of Microsoft.
