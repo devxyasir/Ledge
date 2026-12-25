@@ -106,6 +106,76 @@ impl App {
                 self.dirty |= topic::TIMER;
                 format!("{} {} {}.", tr("Timer set for"), minutes, tr("minutes"))
             }
+            "list_windows" => {
+                let names: Vec<String> = self.st.wins.iter().map(|w| w.title.clone()).collect();
+                if names.is_empty() {
+                    tr("No windows are open.").into()
+                } else {
+                    names.join("\n")
+                }
+            }
+            "system_info" => format!("{:.0}% {} · {:.1}/{:.1} GB", self.st.stats.cpu * 100.0, tr("processor"), self.st.stats.mem_used as f64 / 1e9, self.st.stats.mem_total as f64 / 1e9),
+            "search_file_names" => {
+                let home = std::env::var("USERPROFILE").unwrap_or_default();
+                let want = call.arg.to_lowercase();
+                let mut found = vec![];
+                for dir in ["Documents", "Desktop", "Downloads"] {
+                    walk_names(std::path::Path::new(&format!("{home}\\{dir}")), &want, 0, &mut found);
+                }
+                if found.is_empty() {
+                    tr("Nothing with that name.").into()
+                } else {
+                    found.join("\n")
+                }
+            }
+            "open_folder" => {
+                util::open(&call.arg);
+                format!("{} {}", tr("Opening"), call.arg)
+            }
+            "set_volume" => {
+                let level: f32 = call.arg.parse::<f32>().unwrap_or(0.0) / 100.0;
+                let _ = self.to.audio.send(ledge_platform::audio::Cmd::Volume(level));
+                format!("{} {}%", tr("Volume"), call.arg)
+            }
+            "set_brightness" => {
+                let level: f32 = call.arg.parse::<f32>().unwrap_or(0.0) / 100.0;
+                for screen in &self.st.screens {
+                    let _ = self.to.light.send(ledge_platform::power::Cmd::Set(screen.monitor, level));
+                }
+                format!("{} {}%", tr("Brightness"), call.arg)
+            }
+            "todo" => {
+                let file = ledge_platform::util::data_dir().join("agent").join("todos.txt");
+                let _ = std::fs::create_dir_all(file.parent().unwrap());
+                use std::io::Write;
+                let _ = std::fs::OpenOptions::new().append(true).create(true).open(&file).and_then(|mut f| writeln!(f, "{}", call.arg));
+                format!("{}: {}", tr("Added to your list"), call.arg)
+            }
+            "read_file" => match std::fs::read_to_string(&call.arg) {
+                Ok(text) => text.chars().take(4000).collect(),
+                Err(e) => format!("{}: {e}", tr("That did not work")),
+            },
+            "write_file" => {
+                let text = call.argv.join(" ");
+                match std::fs::write(&call.arg, &text) {
+                    Ok(()) => format!("{} {}", tr("Wrote"), call.arg),
+                    Err(e) => format!("{}: {e}", tr("That did not work")),
+                }
+            }
+            "move_file" => {
+                let to = call.argv.first().cloned().unwrap_or_default();
+                match std::fs::rename(&call.arg, &to) {
+                    Ok(()) => format!("{} {to}", tr("Moved to")),
+                    Err(e) => format!("{}: {e}", tr("That did not work")),
+                }
+            }
+            "run_command" => {
+                let (prog, args) = (call.arg.clone(), call.argv.clone());
+                util::thread("agent-cmd", move || {
+                    let _ = std::process::Command::new(&prog).args(&args).output();
+                });
+                format!("{} {} {}", tr("Running"), call.arg, call.argv.join(" "))
+            }
             _ => tr("I am not allowed to do that").into(),
         };
         self.st.chat.push((false, done));
@@ -223,6 +293,7 @@ impl App {
             Field::AgentWake => self.set(|c| c.agent.wake_word = t),
             Field::AgentStt => self.set(|c| c.agent.stt_cmd = t),
             Field::AgentTts => self.set(|c| c.agent.tts_cmd = t),
+            Field::AgentFolders => self.set(|c| c.agent.folders = t),
             Field::AgentKey if !t.is_empty() => {
                 match creds::save_key(&t) {
                     Ok(()) => {
@@ -236,5 +307,23 @@ impl App {
             _ => {}
         }
         self.dirty |= topic::VIEW;
+    }
+}
+
+/// File names under a folder, three levels deep, at most twenty.
+fn walk_names(dir: &std::path::Path, want: &str, depth: u32, found: &mut Vec<String>) {
+    if depth > 3 || found.len() >= 20 {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.file_name().map(|n| n.to_string_lossy().to_lowercase().contains(want)).unwrap_or(false) {
+                found.push(path.to_string_lossy().into_owned());
+            }
+            if path.is_dir() {
+                walk_names(&path, want, depth + 1, found);
+            }
+        }
     }
 }

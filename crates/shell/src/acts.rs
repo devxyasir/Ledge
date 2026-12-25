@@ -602,7 +602,7 @@ impl App {
                 clear(self);
                 self.agent_send(text);
             }
-            Field::AgentUrl | Field::AgentModel | Field::AgentWake | Field::AgentKey | Field::AgentStt | Field::AgentTts => {
+            Field::AgentUrl | Field::AgentModel | Field::AgentWake | Field::AgentKey | Field::AgentStt | Field::AgentTts | Field::AgentFolders => {
                 self.agent_commit(f);
                 self.set_field(None);
             }
@@ -621,7 +621,7 @@ impl App {
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
             }
-            Field::AgentUrl | Field::AgentModel | Field::AgentWake | Field::AgentKey | Field::AgentStt | Field::AgentTts => self.agent_commit(f),
+            Field::AgentUrl | Field::AgentModel | Field::AgentWake | Field::AgentKey | Field::AgentStt | Field::AgentTts | Field::AgentFolders => self.agent_commit(f),
             _ => {}
         }
     }

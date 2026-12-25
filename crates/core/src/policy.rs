@@ -204,7 +204,7 @@ fn needs_folder(tool: &str) -> bool {
     matches!(tool, "read_file" | "write_file" | "move_file" | "search_file_names")
 }
 
-fn is_shell(program: &str) -> bool {
+pub fn is_shell(program: &str) -> bool {
     let base = program.rsplit(['\\', '/']).next().unwrap_or(program).to_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base);
     matches!(base, "powershell" | "pwsh" | "cmd" | "python" | "python3" | "py" | "node" | "wscript" | "cscript" | "mshta" | "rundll32" | "regsvr32" | "bash" | "sh")
@@ -217,6 +217,10 @@ fn is_absolute(path: &str) -> bool {
 
 /// Is `path` inside `folder`, after resolving `.` and `..` on paper?
 /// `C:\Users\Yasir\Documents\..\secret` is not inside Documents.
+pub fn inside_any(folders: &[String], path: &str) -> bool {
+    folders.iter().any(|f| inside(path, f))
+}
+
 pub fn inside(path: &str, folder: &str) -> bool {
     let (Some(p), Some(f)) = (normalise(path), normalise(folder)) else { return false };
     p == f || p.starts_with(&format!("{f}\\"))
