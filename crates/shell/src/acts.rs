@@ -125,6 +125,21 @@ impl App {
                 wins::close(h);
                 self.after(Tick::Windows, 200);
             }
+            Act::ClearRecent => {
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let dir = std::path::Path::new(&appdata).join("Microsoft\\Windows\\Recent");
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for e in entries.flatten() {
+                            if e.path().extension().is_some_and(|x| x == "lnk") {
+                                let _ = std::fs::remove_file(e.path());
+                            }
+                        }
+                    }
+                }
+                self.st.recent.clear();
+                self.say(tr("Recent files cleared"), "");
+                self.dirty |= topic::VIEW;
+            }
             Act::ShowDesktop => {
                 self.close(false);
                 // The shell's own ToggleDesktop: it minimises everything, and

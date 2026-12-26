@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::{CoCreateInstance, IDispatch, CLSCTX_ALL, DISPATCH_FLAGS, DISPPARAMS};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IDispatch, CLSCTX_ALL, COINIT_APARTMENTTHREADED, DISPATCH_FLAGS, DISPPARAMS};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
@@ -561,6 +561,9 @@ pub fn describe(exe: &str) -> String {
 /// are simulated, and the shell remembers what it put away.
 pub fn toggle_desktop() -> bool {
     unsafe {
+        // COM must be started on this thread first; without it the shell
+        // object silently does nothing on some machines.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // CLSID_Shell, the Shell.Application object.
         const SHELL: GUID = GUID::from_u128(0x13709620_c279_11ce_a49e_444553540000);
         let Ok(shell) = CoCreateInstance::<_, IDispatch>(&SHELL, None, CLSCTX_ALL) else { return false };
@@ -570,8 +573,41 @@ pub fn toggle_desktop() -> bool {
             return false;
         }
         let params = DISPPARAMS::default();
-        shell.Invoke(dispid, &GUID::zeroed(), 0, DISPATCH_FLAGS(1), &params, None, None, None).is_ok()
+        if shell.Invoke(dispid, &GUID::zeroed(), 0, DISPATCH_FLAGS(1), &params, None, None, None).is_ok() {
+            return true;
+        }
     }
+    manual_toggle_desktop()
+}
+
+/// Fallback if the shell object refuses: minimise every visible window and
+/// remember them; the next click restores exactly those.
+fn manual_toggle_desktop() -> bool {
+    use std::sync::Mutex;
+    static PUT_AWAY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    let mut put = PUT_AWAY.lock().unwrap();
+    if !put.is_empty() {
+        for h in put.drain(..) {
+            unsafe {
+                let _ = ShowWindow(hwnd(h), SW_RESTORE);
+            }
+        }
+        return true;
+    }
+    extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let put = &mut *(l.0 as *mut Vec<isize>);
+            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetWindowTextLengthW(h) > 0 {
+                let _ = ShowWindow(h, SW_MINIMIZE);
+                put.push(id(h));
+            }
+        }
+        TRUE
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut *put as *mut Vec<isize> as isize));
+    }
+    !put.is_empty()
 }
 
 #[cfg(test)]

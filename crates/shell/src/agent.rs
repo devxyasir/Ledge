@@ -15,9 +15,20 @@ impl App {
         if text.is_empty() || self.st.agent_busy {
             return;
         }
+        // Local commands work with no model and no key, in English and
+        // Roman Urdu: open Chrome, Chrome kholo, desktop dikhao, volume 40.
+        if let Some(call) = ledge_core::agent::local_command(&text) {
+            self.st.chat.push((true, text));
+            self.agent_tool(call);
+            return;
+        }
         if !self.st.cfg.agent.enabled {
             self.st.chat.push((true, text));
-            self.st.chat.push((false, tr("I am switched off. Turn me on in Settings, under AI agent, and add your model and key.").into()));
+            self.st.chat.push((
+                false,
+                tr("For chat, turn me on in Settings, under AI agent, and add your model and key. Local commands work now: open Chrome, Chrome kholo, desktop dikhao, volume 40, 10 minute timer.")
+                    .into(),
+            ));
             self.dirty |= topic::AGENT;
             return;
         }
