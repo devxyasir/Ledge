@@ -61,6 +61,102 @@ pub struct Release {
     pub sig_api: String,
 }
 
+/// What the last look for a new version came to. One check at a time, asked
+/// for with the button or by the clock; Settings shows this, so a check that
+/// failed says so there instead of looking like "up to date".
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Check {
+    #[default]
+    NotChecked,
+    Checking,
+    UpToDate,
+    Found(Version),
+    Failed(String),
+}
+
+/// The check state Settings reads: the outcome above, when the last check
+/// finished (local seconds, failed ones included), and whether the check in
+/// flight is one the user asked for. That last bit matters when it finishes:
+/// a failed check the user asked for is shown, and a version found by a check
+/// the user asked for is not also announced in the pill.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckState {
+    pub check: Check,
+    pub checked_at: Option<i64>,
+    pub asked: bool,
+}
+
+/// What Settings says about updates, once the install side is folded in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateStatus {
+    NotChecked,
+    Checking,
+    UpToDate,
+    Found(Version),
+    /// The last check failed; the words say why.
+    CheckFailed(String),
+    /// Installing the version on offer failed; it can be tried again.
+    InstallFailed(String),
+    Installing,
+}
+
+impl CheckState {
+    pub fn checking(&self) -> bool {
+        self.check == Check::Checking
+    }
+    /// Start a check. False when one is already running: no second request
+    /// goes out, but a user asking joins the one in flight, so its answer
+    /// is treated as asked for.
+    pub fn begin(&mut self, asked: bool) -> bool {
+        if self.checking() {
+            self.asked |= asked;
+            return false;
+        }
+        self.check = Check::Checking;
+        self.asked = asked;
+        true
+    }
+    /// A check finished, one way or the other, at local time `at`. Gives
+    /// back whether the user asked for it, or nothing when no check was
+    /// running and this answer is a stray to ignore.
+    pub fn finish(&mut self, check: Check, at: i64) -> Option<bool> {
+        if !self.checking() || matches!(check, Check::Checking | Check::NotChecked) {
+            return None;
+        }
+        self.check = check;
+        self.checked_at = Some(at);
+        Some(std::mem::take(&mut self.asked))
+    }
+    /// Whether "Install update" may run: a newer version is known, no
+    /// install is already running, and no check is in flight whose answer
+    /// would land in the middle of installing.
+    pub fn can_install(&self, newer: bool, installing: bool) -> bool {
+        newer && !installing && !self.checking()
+    }
+    /// The one status line, in the order it matters: installing, then
+    /// checking, then a failed install of the version still on offer, then
+    /// a failed check, then the version found, then up to date. A failed
+    /// check does not hide a version already found: it stays installable,
+    /// the status just says the last check failed.
+    pub fn status(&self, newer: Option<Version>, installing: bool, install_failed: Option<&str>) -> UpdateStatus {
+        if installing {
+            UpdateStatus::Installing
+        } else if self.checking() {
+            UpdateStatus::Checking
+        } else if let (Some(e), Some(_)) = (install_failed, newer) {
+            UpdateStatus::InstallFailed(e.to_string())
+        } else if let Check::Failed(e) = &self.check {
+            UpdateStatus::CheckFailed(e.clone())
+        } else if let Some(v) = newer {
+            UpdateStatus::Found(v)
+        } else if matches!(self.check, Check::UpToDate | Check::Found(_)) {
+            UpdateStatus::UpToDate
+        } else {
+            UpdateStatus::NotChecked
+        }
+    }
+}
+
 /// The answer of `/repos/…/releases/latest`. A release that lacks anything needed to check the file is none.
 pub fn read(json: &str) -> Option<Release> {
     let v: Value = serde_json::from_str(json).ok()?;
@@ -381,6 +477,61 @@ mod tests {
             }),
             None
         );
+    }
+    #[test]
+    fn a_check_runs_once_and_remembers_when_it_finished() {
+        let mut s = CheckState::default();
+        assert_eq!(s.status(None, false, None), UpdateStatus::NotChecked);
+        assert_eq!(s.checked_at, None);
+        // The clock starts one; the button joins it instead of doubling it,
+        // and the answer then counts as asked for.
+        assert!(s.begin(false));
+        assert!(s.checking());
+        assert!(!s.begin(true));
+        assert_eq!(s.status(None, false, None), UpdateStatus::Checking);
+        assert_eq!(s.finish(Check::UpToDate, 100), Some(true));
+        assert_eq!((s.check.clone(), s.checked_at, s.asked), (Check::UpToDate, Some(100), false));
+        assert_eq!(s.status(None, false, None), UpdateStatus::UpToDate);
+        // A stray answer with nothing running changes nothing.
+        assert_eq!(s.finish(Check::Found(Version(9, 9, 9)), 200), None);
+        assert_eq!((s.check.clone(), s.checked_at), (Check::UpToDate, Some(100)));
+        // A check that never really finished is not an outcome either.
+        assert!(s.begin(true));
+        assert_eq!(s.finish(Check::Checking, 300), None);
+        assert!(s.checking());
+        // Failure is recorded with its time, not dressed as up to date.
+        assert_eq!(s.finish(Check::Failed("GitHub does not answer".into()), 400), Some(true));
+        assert_eq!(s.checked_at, Some(400));
+        assert_eq!(s.status(None, false, None), UpdateStatus::CheckFailed("GitHub does not answer".into()));
+    }
+    #[test]
+    fn found_failed_and_installing_statuses() {
+        let v = Version(0, 6, 0);
+        let mut s = CheckState::default();
+        assert!(s.begin(true));
+        assert_eq!(s.finish(Check::Found(v), 100), Some(true));
+        assert_eq!(s.status(Some(v), false, None), UpdateStatus::Found(v));
+        assert!(s.can_install(true, false));
+        // The next check fails: the status says so, the version found before
+        // is still there to install, and the time is the failed check's.
+        assert!(s.begin(false));
+        assert!(!s.can_install(true, false), "not while a check is in flight");
+        assert_eq!(s.finish(Check::Failed("no answer".into()), 200), Some(false));
+        assert_eq!(s.status(Some(v), false, None), UpdateStatus::CheckFailed("no answer".into()));
+        assert_eq!(s.checked_at, Some(200));
+        assert!(s.can_install(true, false));
+        // Installing outranks the failed check; a failed install of the
+        // version on offer outranks it too, but only while it is on offer.
+        assert_eq!(s.status(Some(v), true, None), UpdateStatus::Installing);
+        assert!(!s.can_install(true, true));
+        assert_eq!(s.status(Some(v), false, Some("not signed")), UpdateStatus::InstallFailed("not signed".into()));
+        assert_eq!(s.status(None, false, Some("not signed")), UpdateStatus::CheckFailed("no answer".into()));
+        // Nothing newer any more and the last word was a find: up to date.
+        let mut s = CheckState::default();
+        assert!(s.begin(false));
+        assert_eq!(s.finish(Check::Found(v), 100), Some(false));
+        assert_eq!(s.status(None, false, None), UpdateStatus::UpToDate);
+        assert!(!s.can_install(false, false));
     }
     #[test]
     fn told_once() {
