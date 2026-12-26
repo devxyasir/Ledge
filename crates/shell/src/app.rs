@@ -246,6 +246,8 @@ impl App {
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
+        st.opencode_ready = crate::install::hook_connected(ledge_core::hooks::Tool::OpenCode);
+        st.antigravity_ready = crate::install::hook_connected(ledge_core::hooks::Tool::Antigravity);
         st.autostart = crate::install::autostart();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
@@ -483,14 +485,14 @@ impl App {
             self.cancel(Tick::Stats);
         }
         // The second hand: a running timer, or a song that is being looked at.
-        let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
+        let home = self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Calendar));
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if home && playing {
-            self.after(Tick::Second, 1000);
+        } else if home && playing || self.st.stopwatch.running() || self.st.cfg.clock.show_seconds {
+            self.after(Tick::Second, if self.st.stopwatch.running() { 100 } else { 1000 });
         }
         // When does what the pill shows run out?
         let now = Instant::now();
@@ -525,6 +527,10 @@ impl App {
             Tick::Second => {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
+                }
+                if self.st.cfg.clock.show_seconds {
+                    self.st.now = util::local_now();
+                    self.dirty |= topic::CLOCK;
                 }
                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
             }
@@ -1069,6 +1075,24 @@ impl App {
             Msg::AgentReply(out) => self.agent_reply(out),
             Msg::Voice(e) => self.voice_event(e),
             Msg::Transcript(out) => self.transcript(out),
+            Msg::RouterFound(found) => {
+                self.st.router.busy = false;
+                self.st.router.checked = true;
+                self.st.router.found = found;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::RouterModels(out) => {
+                self.st.router.busy = false;
+                match out {
+                    Ok(models) => {
+                        self.st.router.chosen = models.first().cloned();
+                        self.st.router.models = models;
+                        self.st.router.error.clear();
+                    }
+                    Err(e) => self.st.router.error = e,
+                }
+                self.dirty |= topic::VIEW;
+            }
         }
     }
 
@@ -1577,10 +1601,13 @@ impl App {
                 ] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
+                self.st.drafts.insert(Field::World, TextBox::new(&self.st.cfg.clock.world.join(", ")));
                 self.st.drafts.insert(Field::AgentKey, TextBox::default());
                 self.st.agent_key_saved = os::creds::has_key();
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                self.st.opencode_ready = crate::install::hook_connected(ledge_core::hooks::Tool::OpenCode);
+                self.st.antigravity_ready = crate::install::hook_connected(ledge_core::hooks::Tool::Antigravity);
             }
             _ => {}
         }
