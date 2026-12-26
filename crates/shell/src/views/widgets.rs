@@ -475,7 +475,11 @@ fn app_windows(ui: &mut Ui, id: &str) {
         // things; the one in front is ringed in the accent colour and says so.
         ui.p.fill(r, 15.0, if on { c.accent.alpha(0.16) } else { c.card.alpha(0.55) });
         ui.p.stroke(r, 15.0, if on { 2.0 } else { 1.0 }, if on { c.accent } else { c.line });
-        ui.spot(r, &w.title, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
+        let spoken = match &w.profile {
+            Some(p) => format!("{}, {} {}", w.title, p.name, tr("profile")),
+            None => w.title.clone(),
+        };
+        ui.spot(r, &spoken, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
         preview(ui, w, r, true);
         if on {
             let label = tr("In front");
@@ -501,7 +505,12 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool) {
         ui.picture(&IconRef::App(id.clone()), h.cut_left(22.0).center(19.0, 19.0));
         h.cut_left(7.0);
     }
-    if let Some(browser) = ledge_core::tasks::browser_name(&w.exe) {
+    // The profile this window belongs to, picture and name; when it cannot
+    // be known honestly, just the browser's name.
+    if let Some(profile) = &w.profile {
+        let used = ui.profile_chip(h, profile);
+        h.cut_right(used + 6.0);
+    } else if let Some(browser) = ledge_core::tasks::browser_name(&w.exe) {
         let tag_w = ui.p.measure(browser, 10.5, 600) + 14.0;
         let tag = h.cut_right(tag_w).center(tag_w, 18.0);
         ui.p.fill(tag, 9.0, ui.c.card);

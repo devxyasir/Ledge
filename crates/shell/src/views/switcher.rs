@@ -55,7 +55,11 @@ pub fn draw(ui: &mut Ui) {
         if on {
             ui.out.ring = Some((r, 16.0));
         }
-        let s = ui.spot(r, &win.title, 16.0, Act::Window(*hwnd));
+        let spoken = match &win.profile {
+            Some(p) => format!("{}, {} {}", win.title, p.name, tr("profile")),
+            None => win.title.clone(),
+        };
+        let s = ui.spot(r, &spoken, 16.0, Act::Window(*hwnd));
         s.role = Role::Radio(on);
         s.glow = None;
         let mut t = rect(r.x + 10.0, r.y + 5.0, r.w - 14.0, 22.0);
@@ -63,6 +67,16 @@ pub fn draw(ui: &mut Ui) {
         t.cut_left(7.0);
         if i < 9 {
             ui.center(&(i + 1).to_string(), t.cut_right(18.0), 11.0, 600, c.faint);
+        }
+        if let Some(profile) = &win.profile {
+            let used = ui.profile_chip(t, profile);
+            t.cut_right(used + 6.0);
+        } else if let Some(browser) = ledge_core::tasks::browser_name(&win.exe) {
+            let tag_w = ui.p.measure(browser, 10.5, 600) + 14.0;
+            let tag = t.cut_right(tag_w).center(tag_w, 18.0);
+            ui.p.fill(tag, 9.0, c.card);
+            ui.center(browser, tag, 10.5, 600, c.dim);
+            t.cut_right(6.0);
         }
         ui.text(ledge_core::tasks::window_label(&win.title, &st.app_name(&id)), t, 12.5, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
         let shot = rect(r.x + 7.0, r.y + 30.0, r.w - 14.0, r.h - 37.0);
