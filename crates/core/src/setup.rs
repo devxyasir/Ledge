@@ -17,10 +17,13 @@ pub enum Item {
     OpenCode,
     Codex,
     Claude,
+    Node,
+    Python,
 }
 impl Item {
     pub const VOICE: [Item; 4] = [Item::WhisperTiny, Item::WhisperBase, Item::WhisperSmall, Item::Kokoro];
     pub const TOOLS: [Item; 4] = [Item::Router, Item::OpenCode, Item::Codex, Item::Claude];
+    pub const RUNTIMES: [Item; 2] = [Item::Node, Item::Python];
     pub fn id(self) -> &'static str {
         match self {
             Item::WhisperTiny => "whisper-tiny",
@@ -31,6 +34,8 @@ impl Item {
             Item::OpenCode => "opencode",
             Item::Codex => "codex",
             Item::Claude => "claude",
+            Item::Node => "node",
+            Item::Python => "python",
         }
     }
     pub fn name(self) -> &'static str {
@@ -43,6 +48,8 @@ impl Item {
             Item::OpenCode => "OpenCode",
             Item::Codex => "Codex",
             Item::Claude => "Claude Code",
+            Item::Node => "Node.js LTS",
+            Item::Python => "Python 3.12",
         }
     }
     /// The whisper model file this item installs, if it is one.
@@ -71,6 +78,8 @@ impl Item {
             Item::OpenCode => Some("npm install -g opencode-ai"),
             Item::Codex => Some("npm install -g @openai/codex"),
             Item::Claude => Some("npm install -g @anthropic-ai/claude-code"),
+            Item::Node => Some("winget install --id OpenJS.NodeJS.LTS -e"),
+            Item::Python => Some("winget install --id Python.Python.3.12 -e"),
             _ => None,
         }
     }
@@ -92,6 +101,8 @@ impl Item {
             Item::OpenCode => &["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"],
             Item::Codex => &["codex.exe", "codex.cmd", "codex.bat", "codex"],
             Item::Claude => &["claude.exe", "claude.cmd", "claude.bat", "claude"],
+            Item::Node => &["node.exe"],
+            Item::Python => &["python.exe", "python3.exe"],
             _ => &[],
         }
     }
@@ -104,6 +115,8 @@ impl Item {
             Item::OpenCode => crate::router::OPENCODE_INSTALL_URL,
             Item::Codex => "https://github.com/openai/codex",
             Item::Claude => "https://code.claude.com/docs/en/setup",
+            Item::Node => "https://nodejs.org/en/download",
+            Item::Python => "https://www.python.org/downloads/",
         }
     }
     /// Downloads this item needs, in order. The runtime program comes
@@ -114,8 +127,21 @@ impl Item {
             Item::WhisperBase => &[WHISPER_RUNTIME, WHISPER_BASE],
             Item::WhisperSmall => &[WHISPER_RUNTIME, WHISPER_SMALL],
             Item::Kokoro => &[SHERPA_RUNTIME, KOKORO_MODEL],
+            Item::Node => &[NODE_PORTABLE],
+            Item::Python => &[PYTHON_PORTABLE],
             _ => &[],
         }
+    }
+    /// The winget package id for a runtime, when winget is present.
+    pub fn winget_id(self) -> Option<&'static str> {
+        match self {
+            Item::Node => Some("OpenJS.NodeJS.LTS"),
+            Item::Python => Some("Python.Python.3.12"),
+            _ => None,
+        }
+    }
+    pub fn is_runtime(self) -> bool {
+        matches!(self, Item::Node | Item::Python)
     }
     /// About how much an install fetches, for the consent row.
     pub fn approx_bytes(self) -> u64 {
@@ -147,6 +173,8 @@ pub enum Kind {
     SherpaRuntime,
     /// The Kokoro model archive (model, voices, tokens, espeak data).
     KokoroModel,
+    NodeRuntime,
+    PythonRuntime,
 }
 
 /// whisper.cpp Windows x64 program, pinned to one official release so the
@@ -210,6 +238,25 @@ pub const KOKORO_MODEL: Download = Download {
     sha256: None,
     kind: Kind::KokoroModel,
 };
+
+/// Portable Node.js LTS for when winget is missing: official nodejs.org
+/// zip, unpacked into Ledge's own tools folder. Ledge adds it to PATH
+/// only for programs Ledge itself starts; the system PATH is untouched.
+pub const NODE_PORTABLE: Download =
+    Download { label: "Node.js portable", url: "https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip", bytes: None, approx: 32_000_000, sha256: None, kind: Kind::NodeRuntime };
+/// Portable Python embeddable package from python.org, same rules.
+pub const PYTHON_PORTABLE: Download =
+    Download { label: "Python portable", url: "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip", bytes: None, approx: 11_000_000, sha256: None, kind: Kind::PythonRuntime };
+
+/// A version number out of `node --version` / `python --version` output
+/// (`v22.14.0`, `Python 3.12.8`), or None when it says nothing usable.
+pub fn runtime_version(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|w| {
+        let v = w.trim_start_matches('v');
+        let parts: Vec<&str> = v.split('.').collect();
+        (parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))).then(|| v.to_string())
+    })
+}
 
 /// Where one install stands. The shell holds one per item; this machine
 /// keeps the moves honest, so a late progress message cannot revive a
@@ -385,10 +432,18 @@ mod tests {
 
     #[test]
     fn the_catalogue_points_at_official_sources_only() {
-        for item in Item::VOICE.iter().chain(Item::TOOLS.iter()) {
+        for item in Item::VOICE.iter().chain(Item::TOOLS.iter()).chain(Item::RUNTIMES.iter()) {
             assert!(item.official_url().starts_with("https://"), "{}", item.id());
             for d in item.downloads() {
-                assert!(d.url.starts_with("https://github.com/") || d.url.starts_with("https://huggingface.co/ggerganov/whisper.cpp/"), "{} {}", item.id(), d.url);
+                assert!(
+                    d.url.starts_with("https://github.com/")
+                        || d.url.starts_with("https://huggingface.co/ggerganov/whisper.cpp/")
+                        || d.url.starts_with("https://nodejs.org/dist/")
+                        || d.url.starts_with("https://www.python.org/ftp/"),
+                    "{} {}",
+                    item.id(),
+                    d.url
+                );
                 if let Some(sum) = d.sha256 {
                     assert_eq!(sum.len(), 64);
                     assert!(sum.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
@@ -492,5 +547,17 @@ mod tests {
         let before = configure(&mut cfg, Item::Codex, "ignored".into());
         assert_eq!(cfg.stt_cmd, before.stt_cmd);
         assert_eq!(cfg.tts_cmd, before.tts_cmd);
+    }
+
+    #[test]
+    fn runtimes_install_by_winget_or_portable() {
+        assert_eq!(Item::Node.winget_id(), Some("OpenJS.NodeJS.LTS"));
+        assert_eq!(Item::Python.winget_id(), Some("Python.Python.3.12"));
+        assert!(Item::Node.is_runtime() && Item::Python.is_runtime());
+        assert_eq!(Item::Node.downloads()[0].kind, Kind::NodeRuntime);
+        assert_eq!(Item::Python.downloads()[0].kind, Kind::PythonRuntime);
+        assert_eq!(runtime_version("v22.14.0\n").as_deref(), Some("22.14.0"));
+        assert_eq!(runtime_version("Python 3.12.8").as_deref(), Some("3.12.8"));
+        assert_eq!(runtime_version("not a version"), None);
     }
 }
