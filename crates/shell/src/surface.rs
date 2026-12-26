@@ -1,10 +1,10 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::state::{Act, Field, State, What};
-use crate::ui::{draw_sprite, g, Ctx, Drawn, Out, Role, Spot, Sprite, Ui};
+use crate::ui::{draw_sprite, g, Ctx, Drawn, FallSpec, Out, Role, Spot, Sprite, Ui};
 use crate::views;
 use ledge_compose::glass::{fade, go, scale, zoom};
-use ledge_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
+use ledge_compose::parts::{glide, soft_edges, Caret, Fall, Frame, Lens, Marquee, Wave};
 use ledge_compose::play;
 use ledge_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use ledge_core::color::Color;
@@ -330,6 +330,7 @@ pub struct Page {
     focus: Option<Frame>,
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
+    falls: Vec<(FallSpec, Fall)>,
     marquee: Option<(Rect, String, Marquee)>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
@@ -359,6 +360,7 @@ impl Page {
             focus: None,
             caret: None,
             wave: None,
+            falls: vec![],
             marquee: None,
             sprites: HashMap::new(),
             gone: vec![],
@@ -505,6 +507,20 @@ impl Page {
                 if let Some(m) = self.marquee.take() {
                     self.drop_part(&m.2.visual);
                 }
+            }
+        }
+        // The season previews' little weather. Rebuilt only when a
+        // preview's shape or colours change; between repaints the
+        // compositor keeps it falling by itself.
+        if self.falls.len() != self.out.falls.len() || self.falls.iter().zip(&self.out.falls).any(|(a, b)| a.0 != *b) {
+            let old = std::mem::take(&mut self.falls);
+            for (_, f) in &old {
+                self.drop_part(&f.visual);
+            }
+            for spec in self.out.falls.clone() {
+                let f = Fall::new(cx.gfx, px(spec.r, k), k, &spec.colors, spec.count, spec.speed, spec.size, spec.sway, spec.spin)?;
+                kids.InsertAtTop(&f.visual)?;
+                self.falls.push((spec, f));
             }
         }
         match self.out.caret {

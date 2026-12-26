@@ -164,11 +164,26 @@ pub struct Out {
     pub ring: Option<(Rect, f32)>,
     pub sprites: Vec<Sprite>,
     pub wave: Option<(Rect, Color)>,
+    /// Little falling weather inside a rectangle (the season card's
+    /// previews): where, which colours, how many, how fast, how big,
+    /// how far it sways and turns. The compositor runs it.
+    pub falls: Vec<FallSpec>,
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallSpec {
+    pub r: Rect,
+    pub colors: Vec<Color>,
+    pub count: usize,
+    pub speed: f32,
+    pub size: (f32, f32),
+    pub sway: f32,
+    pub spin: f32,
 }
 
 pub struct Ui<'a, 'p> {
