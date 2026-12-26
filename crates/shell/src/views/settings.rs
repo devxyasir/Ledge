@@ -7,7 +7,7 @@ use ledge_core::config::*;
 use ledge_core::date::{minutes, Date};
 use ledge_core::i18n::{long_date, plural, tr};
 use ledge_core::release::{UpdateStatus, Version};
-use ledge_core::seasons::{Hemisphere, Intensity, Mode as SeasonMode, Where as SeasonWhere};
+use ledge_core::seasons::{Hemisphere, Intensity, Mode as SeasonMode, Quality as SeasonQuality, Where as SeasonWhere};
 use ledge_core::usage::seats;
 use ledge_core::{rect, Rect};
 use std::rc::Rc;
@@ -802,6 +802,7 @@ fn rows(l: &mut List, p: Page) {
                 );
             }
             l.pick(tr("How much falls"), "", picks!(cfg.seasons.intensity, seasons.intensity; tr("Light") => Intensity::Light, tr("Medium") => Intensity::Medium, tr("Heavy") => Intensity::Heavy));
+            l.pick(tr("Quality"), tr("Full detail, or Lite for a weaker PC"), picks!(cfg.seasons.quality, seasons.quality; tr("Full") => SeasonQuality::Full, tr("Lite") => SeasonQuality::Lite));
             l.pick(
                 tr("Where it stands"),
                 tr("On the desktop it stays behind your windows; above windows it falls over them, under the bar"),
