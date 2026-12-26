@@ -7,6 +7,14 @@ use std::fmt;
 pub const REPO: &str = "devxyasir/Ledge";
 /// The file of a release that is the program.
 pub const FILE: &str = "ledge.exe";
+/// The minisign signature of that file, next to it in the same release.
+pub const SIG_FILE: &str = "ledge.exe.minisig";
+/// The public key releases are signed with: the base64 second line of the
+/// minisign public key file (see docs/SIGNING.md). Empty means signing is
+/// not switched on yet, and the updater checks only the SHA-256 sum GitHub
+/// keeps. Once a key is pasted here, every update must carry a valid
+/// signature from that key or it is refused and the old version stays.
+pub const MINISIGN_PUBLIC_KEY: &str = "";
 /// Nothing this program has a reason to be bigger than.
 pub const LARGEST: u64 = 64 << 20;
 
@@ -48,6 +56,9 @@ pub struct Release {
     /// SHA-256 in small hexadecimal letters.
     pub sum: String,
     pub page: String,
+    /// Where the signature can be fetched; empty when the release has none.
+    pub sig_url: String,
+    pub sig_api: String,
 }
 
 /// The answer of `/repos/…/releases/latest`. A release that lacks anything needed to check the file is none.
@@ -57,7 +68,9 @@ pub fn read(json: &str) -> Option<Release> {
     if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool).unwrap_or(false)) {
         return None;
     }
-    let file = v.get("assets")?.as_array()?.iter().find(|a| text(a, "name") == FILE)?;
+    let assets = v.get("assets")?.as_array()?;
+    let file = assets.iter().find(|a| text(a, "name") == FILE)?;
+    let sig = assets.iter().find(|a| text(a, "name") == SIG_FILE);
     let digest = text(file, "digest").to_lowercase();
     let r = Release {
         version: Version::parse(&text(&v, "tag_name"))?,
@@ -67,10 +80,14 @@ pub fn read(json: &str) -> Option<Release> {
         size: file.get("size")?.as_u64()?,
         sum: digest.strip_prefix("sha256:")?.into(),
         page: text(&v, "html_url"),
+        sig_url: sig.map_or_else(String::new, |a| text(a, "browser_download_url")),
+        sig_api: sig.map_or_else(String::new, |a| text(a, "url")),
     };
     let ours = r.url.starts_with(&format!("https://github.com/{REPO}/releases/download/"))
         && r.api.starts_with(&format!("https://api.github.com/repos/{REPO}/releases/assets/"))
-        && r.page.starts_with(&format!("https://github.com/{REPO}/releases/"));
+        && r.page.starts_with(&format!("https://github.com/{REPO}/releases/"))
+        && (r.sig_url.is_empty() || r.sig_url.starts_with(&format!("https://github.com/{REPO}/releases/download/")))
+        && (r.sig_api.is_empty() || r.sig_api.starts_with(&format!("https://api.github.com/repos/{REPO}/releases/assets/")));
     let whole = r.sum.len() == 64 && r.sum.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=LARGEST).contains(&r.size);
     (ours && whole).then_some(r)
 }
@@ -112,6 +129,104 @@ fn plain(s: &str) -> String {
     }
     out += rest;
     out.replace("**", "").replace('`', "").trim().chars().take(400).collect()
+}
+
+/// Whether signed releases are required yet.
+pub fn signing_on() -> bool {
+    !MINISIGN_PUBLIC_KEY.trim().is_empty()
+}
+
+/// The signature gate for a downloaded program. With no key embedded this
+/// passes, as before. With a key, a missing or wrong signature fails and
+/// the caller keeps the old version.
+pub fn check_signature(bytes: &[u8], signature: Option<&str>) -> bool {
+    !signing_on() || signature.is_some_and(|sig| verify_minisign(MINISIGN_PUBLIC_KEY, bytes, sig))
+}
+
+/// Verify a minisign signature file against a public key and the file bytes.
+/// `public_key` is the base64 second line of a minisign public key file, or
+/// that whole file. Both signature kinds are accepted: `ED` (the signature
+/// is over the BLAKE2b-512 sum of the file, what minisign makes by default)
+/// and legacy `Ed` (over the file itself). The global signature over the
+/// signature and the trusted comment is checked too, and the key id in the
+/// signature must be the key id of the public key.
+pub fn verify_minisign(public_key: &str, bytes: &[u8], signature: &str) -> bool {
+    use blake2::{Blake2b512, Digest};
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    // The key: "Ed" || key id || 32 public bytes.
+    let Some(key_line) = public_key.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("untrusted comment:")) else { return false };
+    let Some(key) = base64(key_line) else { return false };
+    if key.len() != 42 || &key[..2] != b"Ed" {
+        return false;
+    }
+    let (key_id, key_bytes) = key[2..].split_at(8);
+    let Ok(key_bytes) = key_bytes.try_into() else { return false };
+    let Ok(key) = VerifyingKey::from_bytes(&key_bytes) else { return false };
+
+    // The signature file: comment, signature, trusted comment, global signature.
+    let mut lines = signature.lines();
+    let Some(untrusted) = lines.next() else { return false };
+    if !untrusted.starts_with("untrusted comment:") {
+        return false;
+    }
+    let Some(body) = lines.next().and_then(|l| base64(l.trim())) else { return false };
+    if body.len() != 74 || &body[2..10] != key_id {
+        return false;
+    }
+    let Some(trusted) = lines.next().and_then(|l| l.strip_prefix("trusted comment: ")) else { return false };
+    let Some(global) = lines.next().and_then(|l| base64(l.trim())) else { return false };
+    if global.len() != 64 || lines.any(|l| !l.trim().is_empty()) {
+        return false;
+    }
+
+    let Ok(sig_bytes) = body[10..].try_into() else { return false };
+    let sig = Signature::from_bytes(&sig_bytes);
+    let signed: Vec<u8> = match &body[..2] {
+        b"ED" => Blake2b512::digest(bytes).to_vec(),
+        b"Ed" => bytes.to_vec(),
+        _ => return false,
+    };
+    if key.verify(&signed, &sig).is_err() {
+        return false;
+    }
+    // The trusted comment is signed together with the signature itself.
+    let mut covered = body[10..].to_vec();
+    covered.extend_from_slice(trusted.as_bytes());
+    let Ok(global_bytes) = global.as_slice().try_into() else { return false };
+    key.verify(&covered, &Signature::from_bytes(&global_bytes)).is_ok()
+}
+
+/// Plain base64, as minisign writes it. Anything else is refused.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    fn value(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            n |= if b == b'=' { 0 } else { value(b)? } << (18 - 6 * i);
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..]);
+    }
+    out.truncate(out.len() - pad);
+    Some(out)
 }
 
 /// Kept in `update.json`.
@@ -199,6 +314,73 @@ mod tests {
         // The old asset name is not accepted either; ledge.exe never changes.
         assert_eq!(answer(|v| v["assets"][0]["name"] = concat!("smo", "oth.exe").into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
+    }
+
+    // A test-only key pair, made for these tests. It signs nothing real.
+    const TEST_KEY: &str = "RWRMRURHRQAAAepKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIs";
+    const TEST_MSG: &[u8] = b"Ledge test program bytes";
+    const TEST_SIG_ED: &str = "untrusted comment: signature from minisign secret key\nRURMRURHRQAAAdZICQlVNqxc7aKs6TdLKfmGfgs8fr3AJvdaRz0ngQnNDraVpxauJHiLPmYWKcAOCuSbUa2j0DdafVr7eTdrRAE=\ntrusted comment: timestamp:1767225600\tfile:ledge.exe\nx7nSsWRaaBJVITR0k0/ExwpU+KPJWwqidWk+e8rqgOP78n9mwzG2v7fhjXnSwpNVSsBGZZNItMak//uzrK3kBQ==\n";
+    const TEST_SIG_LEGACY: &str = "untrusted comment: signature from minisign secret key\nRWRMRURHRQAAAcCjou/sQTIv6OIjJClIxTW7sQlYcKUbije8zWmDeogctTWlb/DK8FjiWeBCy5olpb0l61dOMNaq5QFFjhMuSgo=\ntrusted comment: timestamp:1767225600\tfile:ledge.exe\njCsYeSEpLH+rcV3moXYQ6ubwPoD7Sl6lmwxnpdUZUiVnpiG7zjujgWg8/95gunkANGQBdNrcdlfRk8iCqmImCA==\n";
+
+    #[test]
+    fn signed_releases_verify() {
+        // Prehashed (what minisign makes by default) and legacy both pass.
+        assert!(verify_minisign(TEST_KEY, TEST_MSG, TEST_SIG_ED));
+        assert!(verify_minisign(TEST_KEY, TEST_MSG, TEST_SIG_LEGACY));
+        // The whole public key file is accepted too.
+        let file = format!("untrusted comment: minisign public key LEDGE\n{TEST_KEY}\n");
+        assert!(verify_minisign(&file, TEST_MSG, TEST_SIG_ED));
+    }
+    #[test]
+    fn wrong_signatures_are_refused() {
+        // Changed program bytes.
+        assert!(!verify_minisign(TEST_KEY, b"other bytes", TEST_SIG_ED));
+        // A different key with the same key id.
+        let other = "RWRMRURHRQAAAf0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYY";
+        assert!(!verify_minisign(other, TEST_MSG, TEST_SIG_ED));
+        // Tampered trusted comment: the global signature no longer covers it.
+        let tampered = TEST_SIG_ED.replace("file:ledge.exe", "file:other.exe");
+        assert!(!verify_minisign(TEST_KEY, TEST_MSG, &tampered));
+        // Missing pieces and nonsense.
+        for bad in ["", "untrusted comment: x\n", "hello", &TEST_SIG_ED.replace("RURM", "!!!!")] {
+            assert!(!verify_minisign(TEST_KEY, TEST_MSG, bad), "{bad:?}");
+        }
+        assert!(!verify_minisign("not a key", TEST_MSG, TEST_SIG_ED));
+        assert!(!verify_minisign("", TEST_MSG, TEST_SIG_ED));
+    }
+    #[test]
+    fn the_gate_follows_the_embedded_key() {
+        // Signing is off until a real public key is pasted in: no signature
+        // is asked for, and the SHA-256 check is the one that runs.
+        assert!(!signing_on());
+        assert!(check_signature(TEST_MSG, None));
+    }
+    #[test]
+    fn a_signature_asset_is_read() {
+        let r = answer(|v| {
+            v["assets"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": "ledge.exe.minisig", "size": 300,
+                "url": "https://api.github.com/repos/devxyasir/Ledge/releases/assets/2",
+                "browser_download_url": "https://github.com/devxyasir/Ledge/releases/download/v0.3.0/ledge.exe.minisig",
+            }));
+        })
+        .unwrap();
+        assert!(r.sig_url.ends_with("ledge.exe.minisig") && r.sig_api.ends_with("/2"));
+        // Without one, the fields are empty; the updater refuses it once
+        // signing is on, with a message, instead of hiding the release.
+        let r = answer(|_| {}).unwrap();
+        assert!(r.sig_url.is_empty() && r.sig_api.is_empty());
+        // A signature pointing at another repository is not ours.
+        assert_eq!(
+            answer(|v| {
+                v["assets"].as_array_mut().unwrap().push(serde_json::json!({
+                    "name": "ledge.exe.minisig", "size": 300,
+                    "url": "https://api.github.com/repos/someone/else/releases/assets/2",
+                    "browser_download_url": "https://github.com/someone/else/releases/download/v0.3.0/ledge.exe.minisig",
+                }));
+            }),
+            None
+        );
     }
     #[test]
     fn told_once() {
