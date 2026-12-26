@@ -451,6 +451,11 @@ pub struct AgentCfg {
     pub screen_narrate: bool,
     /// Most typed steps one screen task may take (1-20).
     pub screen_step_limit: u32,
+    /// Proactive quick-action suggestions from the active window's
+    /// title/app, shown in the assistant panel. Opt-in, off by
+    /// default; suggestions only fill/send a normal chat message and
+    /// every tool still goes through the policy above.
+    pub proactive: bool,
 }
 impl Default for AgentCfg {
     fn default() -> Self {
@@ -488,6 +493,7 @@ impl Default for AgentCfg {
             screen_agent: false,
             screen_narrate: false,
             screen_step_limit: 6,
+            proactive: false,
         }
     }
 }
