@@ -3,6 +3,16 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.8.0
+
+### New
+
+- Voice preview and speech test. Install buttons with download progress, cancel, retry and rollback for whisper models, Kokoro, 9Router and coding agents.
+- AI limits shows Claude Code, Codex and OpenCode stats on hover. Connected agent CLIs can be the assistant brain.
+- Screen agent: live Seeing, Thinking, Acting narration, approval cards, stop switch and audit log.
+- Show-desktop corner fixed from real logs: manual minimise and restore is primary. Profile name chips fit inside preview cards.
+- Settings scrollbar spacing and section polish.
+
 ## 0.7.0
 
 ### New
@@ -12,6 +22,9 @@ those who use Ledge: what they will notice, in plain words.
 - Show-desktop corner works in try mode above the Windows taskbar, smaller line, test button and click log.
 - Tray pin icons, per-screen apps, floating panels, per-player media controls, per-app volume, icon size, middle-click close, disk busy, Windows accent, HDR brightness.
 - New banner. No black band behind the bar.
+- Show-desktop corner: windows are now put away and brought back by Ledge itself and verified one by one, because the Windows shell call reported success and did nothing while the taskbar was hidden. A double press inside 600 ms no longer undoes itself.
+- Browser profile chips on preview cards fit their header: a long name ellipsises inside its pill on a small card instead of covering the icon, the title or the close button, and the chip always shows when the profile is known.
+- Screen agent (Settings, AI agent, off by default): a task looks at the screen when the chosen model can see images, narrates seeing, thinking, acting and done live in the assistant panel (aloud if asked), and acts one typed step at a time through the same Ask/Full permissions, with a step limit, a Stop button and an audit log. Deleting, sending, paying and installing are never allowed; a model that cannot see images plans from your words and the open windows and says so.
 
 ## 0.6.0
 
