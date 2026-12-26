@@ -3,6 +3,15 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.9.0
+
+### New
+
+- Preview thumbnails stay synced: minimised windows show their last real frame, hover shows instantly.
+- Assistant presence states, streaming replies, conversation memory and opt-in quick actions.
+- AI limits proper detection for Claude Code, Codex, OpenCode and Antigravity with refresh.
+- Built-in Node.js and Python install through winget or portable download, with fail protection.
+
 ## 0.8.1
 
 ### Fixed

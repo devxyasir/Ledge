@@ -1,4 +1,15 @@
 //! Live pictures of other windows, drawn by the window manager on top of everything else in ours.
+//!
+//! Registering a thumbnail with DWM is the slow part, so a picture that
+//! leaves the screen is not unregistered: it is hidden and kept in a
+//! pool, ready to be shown again the moment its card is hovered, with
+//! no load-on-hover blank. The pool is capped (see [`POOL_CAP`]) and
+//! evicts the least recently shown first; a pooled picture whose
+//! source no longer answers, or whose source has changed size, is
+//! dropped and registered afresh instead of being revived stale.
+//! Nothing here runs on a timer: pictures move only when the shell
+//! asks for a new set, which it does on every refresh while a panel
+//! is open, so an open panel's pictures stay current.
 use ledge_shapes::{rect, Rect};
 use std::ffi::c_void;
 use windows::core::*;
@@ -7,6 +18,17 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows_numerics::Matrix3x2;
+
+/// How many hidden registrations are retained for reuse, mirroring
+/// `ledge_core::preview::POOL_CAP` (this crate cannot depend on core).
+/// The cap is the memory bound: a registration holds no pixel copy in
+/// our process (DWM shares the source window's surface, and for a
+/// minimised window shows its last frame), but each retained one
+/// keeps a DWM thumbnail, a composition visual and clip, and the
+/// source surface alive in DWM. Pictures on screen are not counted;
+/// when a panel closes, only the most recently shown `POOL_CAP`
+/// survive in the pool.
+const POOL_CAP: usize = 24;
 
 type Shared = unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT;
 
@@ -29,6 +51,10 @@ pub struct Thumbs {
     win: HWND,
     tree: Option<Tree>,
     shown: Vec<Pic>,
+    /// Hidden registrations kept for reuse, least recently shown
+    /// first. A pooled picture is invisible: its visual is out of the
+    /// tree, or its plain thumbnail is marked not visible.
+    pool: Vec<Pic>,
 }
 
 struct Pic {
@@ -37,14 +63,19 @@ struct Pic {
     at: Rect,
     fills: Rect,
     k: f32,
+    /// The source window's size when this was registered. A pooled
+    /// picture is only revived while the source still reports this
+    /// size; a resize means the registered source rectangle is stale.
+    size: (i32, i32),
     id: isize,
-    /// Only with rounded corners.
-    page: Option<IDCompositionVisual2>,
+    /// Only with rounded corners: the visual in the tree, and its
+    /// clip, whose corner radius follows the fit.
+    page: Option<(IDCompositionVisual2, IDCompositionRectangleClip)>,
 }
 
 impl Thumbs {
     pub fn new(win: isize) -> Thumbs {
-        Thumbs { win: HWND(win as _), tree: None, shown: vec![] }
+        Thumbs { win: HWND(win as _), tree: None, shown: vec![], pool: vec![] }
     }
     fn tree(&mut self) -> Option<&Tree> {
         if self.tree.is_none() {
@@ -61,43 +92,77 @@ impl Thumbs {
         }
         self.tree.as_ref()
     }
-    /// Whether exactly these windows are already shown, wherever they
-    /// stand: then they can simply be moved, with no waiting.
-    pub fn same_sources(&self, list: &[(isize, Rect)]) -> bool {
-        self.shown.len() == list.len() && list.iter().all(|(source, _)| self.shown.iter().any(|p| p.source == *source))
-    }
     /// Show exactly these windows at these places, in pixels of our window. Each is fitted inside its place.
+    /// A window already shown is moved, one in the pool is revived, and only a
+    /// window seen for the first time (or whose source changed size or closed)
+    /// is registered now. The rest go back to the pool, hidden.
     pub fn show(&mut self, list: &[(isize, Rect)], radius: f32) {
         if self.shown.len() == list.len() && self.shown.iter().zip(list).all(|(a, b)| a.source == b.0 && a.at == b.1) {
             return;
         }
         let mut old = std::mem::take(&mut self.shown);
         for (source, at) in list {
-            // Starting over makes it blink, so one that has only moved is moved. Rounding to whole
-            // pixels may have changed its size by one.
-            let same = |p: &Pic| p.source == *source && (p.at.w - at.w).abs() < 1.5 && (p.at.h - at.h).abs() < 1.5;
-            let pic = match old.iter().position(same) {
-                Some(i) => Some(old.remove(i).moved(*at)),
+            // Starting over makes it blink, so one that has only moved is moved,
+            // and one pooled from an earlier hover is revived as it stands.
+            let held = match old.iter().position(|p| p.source == *source) {
+                Some(i) => Some((old.remove(i), false)),
+                None => self.pool.iter().position(|p| p.source == *source).map(|i| (self.pool.remove(i), true)),
+            };
+            let pic = match held {
+                // A shown picture is simply moved. A pooled one is only
+                // revived while its source still answers at the size it
+                // was registered at; a closed or resized source is
+                // dropped below and registered afresh.
+                Some((mut p, pooled)) if !pooled || p.still_current() => {
+                    if pooled {
+                        if let (Some((v, _)), Some(t)) = (&p.page, &self.tree) {
+                            unsafe {
+                                let _ = t.host.AddVisual(v, false, None);
+                            }
+                        }
+                    }
+                    p.fit(*at, radius);
+                    Some(p)
+                }
+                Some((p, _)) => {
+                    self.drop_pic(p);
+                    self.add(*source, *at, radius)
+                }
                 None => self.add(*source, *at, radius),
             };
             self.shown.extend(pic);
         }
         for p in old {
-            self.drop_pic(p);
+            self.retain(p);
         }
-        if let Some(t) = &self.tree {
-            unsafe {
-                let _ = t.dev.Commit();
-            }
-        }
+        self.evict();
+        self.commit();
     }
+    /// Hide every picture, keeping the registrations pooled for the
+    /// next hover instead of unregistering them.
     pub fn clear(&mut self) {
         if self.shown.is_empty() {
             return;
         }
         for p in std::mem::take(&mut self.shown) {
+            self.retain(p);
+        }
+        self.evict();
+        self.commit();
+    }
+    /// Put a picture away hidden, as the most recently shown in the pool.
+    fn retain(&mut self, mut p: Pic) {
+        p.hide(self.tree.as_ref());
+        self.pool.push(p);
+    }
+    /// Drop the least recently shown pooled pictures past the cap.
+    fn evict(&mut self) {
+        while self.pool.len() > POOL_CAP {
+            let p = self.pool.remove(0);
             self.drop_pic(p);
         }
+    }
+    fn commit(&self) {
         if let Some(t) = &self.tree {
             unsafe {
                 let _ = t.dev.Commit();
@@ -107,7 +172,7 @@ impl Thumbs {
     fn drop_pic(&self, p: Pic) {
         unsafe {
             let _ = DwmUnregisterThumbnail(p.id);
-            if let (Some(v), Some(t)) = (p.page, &self.tree) {
+            if let (Some((v, _)), Some(t)) = (p.page, &self.tree) {
                 let _ = t.host.RemoveVisual(&v);
             }
         }
@@ -142,12 +207,12 @@ impl Thumbs {
                     let v = IUnknown::from_raw(v);
                     if let Ok(page) = place(t, &v, q, k, (w, h), radius) {
                         let _ = DwmUnregisterThumbnail(plain);
-                        return Some(Pic { source: src, at, fills: q, k, id, page: Some(page) });
+                        return Some(Pic { source: src, at, fills: q, k, size: (size.cx, size.cy), id, page: Some(page) });
                     }
                     let _ = DwmUnregisterThumbnail(id);
                 }
             }
-            let p = Pic { source: src, at, fills: q, k, id: plain, page: None };
+            let p = Pic { source: src, at, fills: q, k, size: (size.cx, size.cy), id: plain, page: None };
             p.put();
             Some(p)
         }
@@ -155,17 +220,56 @@ impl Thumbs {
 }
 
 impl Pic {
-    fn moved(mut self, at: Rect) -> Pic {
-        self.fills = self.fills.offset(at.x - self.at.x, at.y - self.at.y);
+    /// Whether the source still answers with the size this was
+    /// registered at. A closed window, or one resized since, fails:
+    /// the caller drops this and registers afresh.
+    fn still_current(&self) -> bool {
+        unsafe { DwmQueryThumbnailSourceSize(self.id).is_ok_and(|s| (s.cx, s.cy) == self.size) }
+    }
+    /// Fit the picture inside a new place, at whatever size that
+    /// place is: a pooled picture revived into a different card (the
+    /// switcher, a changed preview size) is refitted, not stretched.
+    fn fit(&mut self, at: Rect, radius: f32) {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        self.k = (at.w / w).min(at.h / h).min(1.0);
+        let q = at.center((w * self.k).round(), (h * self.k).round());
+        self.fills = rect(q.x.round(), q.y.round(), q.w, q.h);
         self.at = at;
+        if let Some((_, clip)) = &self.page {
+            let q = radius / self.k;
+            unsafe {
+                let _ = clip.SetTopLeftRadiusX2(q);
+                let _ = clip.SetTopLeftRadiusY2(q);
+                let _ = clip.SetTopRightRadiusX2(q);
+                let _ = clip.SetTopRightRadiusY2(q);
+                let _ = clip.SetBottomLeftRadiusX2(q);
+                let _ = clip.SetBottomLeftRadiusY2(q);
+                let _ = clip.SetBottomRightRadiusX2(q);
+                let _ = clip.SetBottomRightRadiusY2(q);
+            }
+        }
         self.put();
-        self
+    }
+    /// Take the picture off the screen without unregistering it.
+    fn hide(&mut self, tree: Option<&Tree>) {
+        unsafe {
+            match (&self.page, tree) {
+                (Some((v, _)), Some(t)) => {
+                    let _ = t.host.RemoveVisual(v);
+                }
+                (Some(_), None) => {}
+                (None, _) => {
+                    let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE, fVisible: false.into(), ..Default::default() };
+                    let _ = DwmUpdateThumbnailProperties(self.id, &p);
+                }
+            }
+        }
     }
     fn put(&self) {
         let q = self.fills;
         unsafe {
             let _ = match &self.page {
-                Some(v) => v.SetTransform2(&Matrix3x2 { M11: self.k, M12: 0.0, M21: 0.0, M22: self.k, M31: q.x, M32: q.y }),
+                Some((v, _)) => v.SetTransform2(&Matrix3x2 { M11: self.k, M12: 0.0, M21: 0.0, M22: self.k, M31: q.x, M32: q.y }),
                 None => {
                     let to = RECT { left: q.x as i32, top: q.y as i32, right: q.right() as i32, bottom: q.bottom() as i32 };
                     let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION, rcDestination: to, fVisible: true.into(), ..Default::default() };
@@ -176,7 +280,7 @@ impl Pic {
     }
 }
 
-fn place(t: &Tree, v: &IUnknown, at: Rect, k: f32, size: (f32, f32), radius: f32) -> Result<IDCompositionVisual2> {
+fn place(t: &Tree, v: &IUnknown, at: Rect, k: f32, size: (f32, f32), radius: f32) -> Result<(IDCompositionVisual2, IDCompositionRectangleClip)> {
     unsafe {
         let v: IDCompositionVisual2 = v.cast()?;
         let clip = t.dev.CreateRectangleClip()?;
@@ -198,12 +302,17 @@ fn place(t: &Tree, v: &IUnknown, at: Rect, k: f32, size: (f32, f32), radius: f32
         page.SetClip(&clip)?;
         page.AddVisual(&v, false, None)?;
         t.host.AddVisual(&page, false, None)?;
-        Ok(page)
+        Ok((page, clip))
     }
 }
 
 impl Drop for Thumbs {
     fn drop(&mut self) {
-        self.clear();
+        // Really unregister everything, shown and pooled alike: the
+        // pool is only for reuse while this overlay lives.
+        for p in std::mem::take(&mut self.shown).into_iter().chain(std::mem::take(&mut self.pool)) {
+            self.drop_pic(p);
+        }
+        self.commit();
     }
 }
