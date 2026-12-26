@@ -675,29 +675,66 @@ pub fn describe(exe: &str) -> String {
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopToggle {
     pub ok: bool,
-    /// Where the shell call stopped: "ok", or the step that failed.
+    /// "manual", "com" or "debounced": which path actually ran.
+    pub method: &'static str,
+    /// Where the shell call stopped: "not-called", "ok", or the step
+    /// that failed. COM is only called when doing it by hand found
+    /// nothing to move.
     pub com_stage: &'static str,
-    /// That step's HRESULT (`0` when the shell call worked).
+    /// That step's HRESULT (`0` when the shell call was not made or worked).
     pub com_code: i32,
-    /// Windows the by-hand fallback put away or brought back; `0` when
-    /// the shell call worked, or when there was nothing to move.
+    /// Windows put away or brought back by hand.
     pub manual: usize,
-    /// The fallback brought windows back rather than putting them away.
+    /// Windows there were to move, before moving any.
+    pub candidates: usize,
+    /// Windows still not in the wanted state when verification ended.
+    pub remaining: usize,
+    /// Verification saw every candidate reach the wanted state.
+    pub verified: bool,
+    /// Windows came back rather than being put away.
     pub restored: bool,
+    /// A second toggle inside the debounce window was ignored.
+    pub debounced: bool,
 }
 
-/// Show the desktop, or bring everything back: the Windows shell's own
-/// ToggleDesktop, the same call the taskbar's corner makes. No key presses
-/// are simulated, and the shell remembers what it put away. Every way the
-/// shell call can fail falls through to doing it by hand.
+/// Show the desktop, or bring everything back, by hand first.
+///
+/// The shell's ToggleDesktop cannot be trusted here: with the Windows
+/// taskbar hidden by Ledge it reports success and does nothing (corner
+/// log, installed build). So the manual minimise/restore is primary and
+/// is verified window by window; COM is called only when manual finds
+/// nothing at all to move, which is also how a desktop the shell itself
+/// put away earlier still comes back. Toggles inside 600 ms of the last
+/// accepted one are ignored, so a double press cannot put windows away
+/// and instantly bring them back.
 pub fn toggle_desktop() -> DesktopToggle {
-    match shell_toggle_desktop() {
-        Ok(()) => DesktopToggle { ok: true, com_stage: "ok", com_code: 0, manual: 0, restored: false },
-        Err((com_stage, com_code)) => {
-            let (manual, restored, ok) = manual_toggle_desktop();
-            DesktopToggle { ok, com_stage, com_code, manual, restored }
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|t| within_debounce(now.duration_since(t))) {
+            return DesktopToggle { ok: true, method: "debounced", com_stage: "not-called", com_code: 0, manual: 0, candidates: 0, remaining: 0, verified: false, restored: false, debounced: true };
         }
+        *last = Some(now);
     }
+    let manual = manual_toggle_desktop();
+    if manual.candidates > 0 {
+        return manual;
+    }
+    // Nothing by hand: the desktop is already showing, everything is
+    // already away, or the shell put it away itself. Only now ask COM,
+    // and say in the result that its word was not verified.
+    match shell_toggle_desktop() {
+        Ok(()) => DesktopToggle { ok: true, method: "com", com_stage: "ok", com_code: 0, ..manual },
+        Err((com_stage, com_code)) => DesktopToggle { ok: true, method: "com", com_stage, com_code, ..manual },
+    }
+}
+
+/// A toggle this soon after the last accepted one is the same press
+/// bouncing, not a request to bring everything back.
+fn within_debounce(elapsed: Duration) -> bool {
+    elapsed < Duration::from_millis(600)
 }
 
 fn shell_toggle_desktop() -> std::result::Result<(), (&'static str, i32)> {
@@ -707,8 +744,7 @@ fn shell_toggle_desktop() -> std::result::Result<(), (&'static str, i32)> {
         // (already started, as the app's own STA start leaves it) both
         // count, and each is balanced by CoUninitialize below once the
         // shell object is gone. A thread already in another apartment
-        // (RPC_E_CHANGED_MODE) cannot take this call: say so, and the
-        // by-hand fallback runs instead of a silent nothing.
+        // (RPC_E_CHANGED_MODE) cannot take this call.
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if init.is_err() {
             return Err(("CoInitializeEx", init.0));
@@ -747,62 +783,99 @@ fn shell_window(h: HWND) -> bool {
     )
 }
 
-/// Fallback if the shell object refuses: minimise the windows the taskbar
-/// would show and remember them; the next click restores exactly those.
-/// Our own windows, the taskbar, the desktop and tool windows are left
-/// alone, as the shell's own call leaves them. Returns how many windows
-/// moved, whether they came back, and whether it worked.
-fn manual_toggle_desktop() -> (usize, bool, bool) {
-    use std::sync::Mutex;
-    static PUT_AWAY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-    let mut put = PUT_AWAY.lock().unwrap_or_else(|e| e.into_inner());
-    if !put.is_empty() {
-        // Bring them back in the reverse of the order they were put away,
-        // so the one that was in front ends in front again. Only what is
-        // still put away: one brought back by hand and maximised since
-        // must not be shrunk by restoring it again, and one that refuses
-        // to come back stays on the list for the next click.
-        let (mut back, mut left, mut front_most) = (0usize, Vec::new(), None);
-        for h in put.drain(..).rev() {
-            unsafe {
-                if IsWindow(Some(hwnd(h))).as_bool() && IsIconic(hwnd(h)).as_bool() {
-                    let _ = ShowWindow(hwnd(h), SW_RESTORE);
-                    if IsIconic(hwnd(h)).as_bool() {
-                        left.push(h);
-                    } else {
-                        back += 1;
-                        front_most = Some(h);
-                    }
-                }
-            }
-        }
-        left.reverse();
-        *put = left;
-        if let Some(h) = front_most {
-            front(h);
-        }
-        return (back, true, back > 0 || put.is_empty());
-    }
+/// The windows a show-desktop would put away right now: on the taskbar,
+/// not the shell's, not ours, not already minimised. Enumerated first,
+/// moved second, so verification counts the same set that was asked.
+fn desktop_candidates() -> Vec<isize> {
     extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         unsafe {
-            let put = &mut *(l.0 as *mut Vec<isize>);
+            let found = &mut *(l.0 as *mut Vec<isize>);
             if on_taskbar(h) && !shell_window(h) && !IsIconic(h).as_bool() && pid(h) != GetCurrentProcessId() {
-                let _ = ShowWindow(h, SW_MINIMIZE);
-                // Only remember what really went away: a window running
-                // as administrator refuses, and remembering it would make
-                // the next click "restore" a window that never left.
-                if IsIconic(h).as_bool() {
-                    put.push(id(h));
-                }
+                found.push(id(h));
             }
         }
         TRUE
     }
+    let mut found = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut *put as *mut Vec<isize> as isize));
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut Vec<isize> as isize));
     }
-    // Nothing to put away means the desktop is already showing.
-    (put.len(), false, true)
+    found
+}
+
+/// Wait, up to 300 ms, for every window to reach the wanted state
+/// (minimised, or back). Halfway, windows still refusing get their own
+/// system-menu command, which even a program running as administrator
+/// takes. Returns how many never got there.
+fn verify_desktop(windows: &[isize], minimised: bool) -> usize {
+    let there = |h: isize| unsafe { !IsWindow(Some(hwnd(h))).as_bool() || IsIconic(hwnd(h)).as_bool() == minimised };
+    let started = Instant::now();
+    let mut nudged = false;
+    loop {
+        let remaining = windows.iter().filter(|h| !there(**h)).count();
+        if remaining == 0 || started.elapsed() >= Duration::from_millis(300) {
+            return remaining;
+        }
+        if !nudged && started.elapsed() >= Duration::from_millis(120) {
+            nudged = true;
+            let command = if minimised { SC_MINIMIZE } else { SC_RESTORE };
+            for h in windows.iter().filter(|h| !there(**h)) {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd(*h)), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Minimise the windows the taskbar would show and remember them; the
+/// next toggle restores exactly those. Our own windows, the taskbar, the
+/// desktop and tool windows are left alone. The result is verified:
+/// `remaining` counts candidates still standing after 300 ms, and only
+/// windows that really went away are remembered, so the next click
+/// never "restores" a window that never left.
+fn manual_toggle_desktop() -> DesktopToggle {
+    use std::sync::Mutex;
+    static PUT_AWAY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    let mut put = PUT_AWAY.lock().unwrap_or_else(|e| e.into_inner());
+    let base = DesktopToggle { ok: true, method: "manual", com_stage: "not-called", com_code: 0, manual: 0, candidates: 0, remaining: 0, verified: false, restored: false, debounced: false };
+    if !put.is_empty() {
+        // Bring them back in the reverse of the order they were put
+        // away, so the one that was in front ends in front again. Only
+        // what is still put away: one brought back by hand and maximised
+        // since must not be shrunk by restoring it again, and one that
+        // refuses to come back stays on the list for the next click.
+        let away: Vec<isize> = put.iter().copied().filter(|h| unsafe { IsWindow(Some(hwnd(*h))).as_bool() && IsIconic(hwnd(*h)).as_bool() }).collect();
+        if away.is_empty() {
+            put.clear();
+            return base;
+        }
+        for h in away.iter().rev() {
+            unsafe {
+                let _ = ShowWindowAsync(hwnd(*h), SW_RESTORE);
+            }
+        }
+        let remaining = verify_desktop(&away, false);
+        let back: Vec<isize> = away.iter().copied().filter(|h| unsafe { IsWindow(Some(hwnd(*h))).as_bool() && !IsIconic(hwnd(*h)).as_bool() }).collect();
+        *put = away.iter().copied().filter(|h| !back.contains(h)).collect();
+        if let Some(h) = back.first() {
+            front(*h);
+        }
+        return DesktopToggle { ok: !back.is_empty(), manual: back.len(), candidates: away.len(), remaining, verified: remaining == 0, restored: true, ..base };
+    }
+    let candidates = desktop_candidates();
+    if candidates.is_empty() {
+        return base;
+    }
+    for h in &candidates {
+        unsafe {
+            let _ = ShowWindowAsync(hwnd(*h), SW_MINIMIZE);
+        }
+    }
+    let remaining = verify_desktop(&candidates, true);
+    *put = candidates.iter().copied().filter(|h| unsafe { IsWindow(Some(hwnd(*h))).as_bool() && IsIconic(hwnd(*h)).as_bool() }).collect();
+    DesktopToggle { ok: !put.is_empty(), manual: put.len(), candidates: candidates.len(), remaining, verified: remaining == 0, restored: false, ..base }
 }
 
 #[cfg(test)]
@@ -836,6 +909,13 @@ mod tests {
         assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_THICKFRAME, false, screen, screen));
         assert!(!is_fullscreen_window("IslandWindow", WS_POPUP, false, screen, screen));
         assert!(!is_fullscreen_window("Windows.UI.Core.CoreWindow", WS_POPUP, false, screen, screen));
+    }
+    #[test]
+    fn a_bouncing_corner_press_is_one_toggle() {
+        assert!(within_debounce(Duration::from_millis(0)));
+        assert!(within_debounce(Duration::from_millis(599)));
+        assert!(!within_debounce(Duration::from_millis(600)));
+        assert!(!within_debounce(Duration::from_secs(5)));
     }
     #[test]
     fn click_through_and_overlay_styles() {
