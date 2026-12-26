@@ -1107,3 +1107,11 @@ I could not take a screenshot, so I am working from your words and the open wind
 A connected agent is asked with words only, so I cannot see the screen. I am working from your words and the open windows. = Połączony agent jest pytany tylko słowami, więc nie widzę ekranu. Pracuję na podstawie Twoich słów i otwartych okien.
 Has a question = Ma pytanie
 Finished = Skończył
+A voice file is missing: = Brakuje pliku głosu:
+Details are in voice.log, in Ledge's folder. = Szczegóły są w pliku voice.log w folderze Ledge.
+Kokoro-82M here speaks English only. = Kokoro-82M mówi tutaj tylko po angielsku.
+the local program failed, so the provider heard this = program lokalny zawiódł, więc usłyszał to dostawca
+Voice engine: Windows voice, ready. = Silnik głosu: głos Windows, gotowy.
+Voice engine: local program and its files are in place. = Silnik głosu: program lokalny i jego pliki są na miejscu.
+Voice engine: a file is missing, so the Windows voice will speak instead: = Silnik głosu: brakuje pliku, więc zamiast niego odezwie się głos Windows:
+Voice engine: no local command, so the Windows voice speaks. = Silnik głosu: brak polecenia lokalnego, więc mówi głos Windows.
