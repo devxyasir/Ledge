@@ -4,9 +4,10 @@ use crate::app::App;
 use crate::jobs;
 use crate::state::*;
 use crate::views::topic;
-use ledge_core::agent::{decide, wake_command, Decision, Reply, ToolCall, Voice};
+use ledge_core::agent::{decide, wake_command, Decision, Reply, ToolCall, Voice, VoiceTest};
 use ledge_core::edit::TextBox;
 use ledge_core::i18n::tr;
+use ledge_core::screen::{done_text, screen_decide, Phase, ScreenRun};
 use ledge_platform::{creds, mic, util, wins};
 
 impl App {
@@ -19,22 +20,28 @@ impl App {
         // Roman Urdu: open Chrome, Chrome kholo, desktop dikhao, volume 40.
         if let Some(call) = ledge_core::agent::local_command(&text) {
             self.st.chat.push((true, text));
-            self.agent_tool(call);
+            let done = self.agent_tool(call);
+            self.st.chat.push((false, done));
+            self.dirty |= topic::AGENT;
             return;
         }
         if !self.st.cfg.agent.enabled {
             self.st.chat.push((true, text));
             self.st.chat.push((
                 false,
-                tr("For chat, turn me on in Settings, under AI agent, and add your model and key. Local commands work now: open Chrome, Chrome kholo, desktop dikhao, volume 40, 10 minute timer.")
+                tr("For chat, turn me on in Settings, under AI agent, and add your model and key, or choose a connected agent there. Local commands work now: open Chrome, Chrome kholo, desktop dikhao, volume 40, 10 minute timer.")
                     .into(),
             ));
             self.dirty |= topic::AGENT;
             return;
         }
+        if self.st.cfg.agent.screen_agent {
+            self.screen_start(text);
+            return;
+        }
         self.st.chat.push((true, text));
         self.st.agent_busy = true;
-        self.st.agent_status = tr("Thinking…").into();
+        self.st.agent_status = if self.st.cfg.agent.provider.is_cli() { format!("{} {}…", tr("Asking"), self.st.cfg.agent.provider.label()) } else { tr("Thinking…").into() };
         self.dirty |= topic::AGENT;
         jobs::agent_chat(&self.link, self.st.cfg.agent.clone(), self.st.chat.clone());
     }
@@ -51,7 +58,10 @@ impl App {
                 }
                 if let Some(call) = reply.call {
                     match decide(&self.st.cfg.agent, &call) {
-                        Decision::Allow => self.agent_tool(call),
+                        Decision::Allow => {
+                            let done = self.agent_tool(call);
+                            self.st.chat.push((false, done));
+                        }
                         Decision::Ask => {
                             self.st.agent_pending = Some(call);
                             self.open(What::Agent, None, None);
@@ -68,16 +78,216 @@ impl App {
 
     pub fn agent_approve(&mut self, yes: bool) {
         let Some(call) = self.st.agent_pending.take() else { return };
+        if self.st.screen_run.as_ref().is_some_and(|r| r.active) {
+            // A screen task was waiting on this card: yes runs the one
+            // step and looks again; no is fed back as an observation so
+            // the plan can go another way, inside the step limit. The
+            // Stop button ends the whole task.
+            if yes {
+                self.screen_audit("approved", &call.describe());
+                self.screen_act(call);
+            } else {
+                let said = format!("{}: {}", tr("You said no to"), call.describe());
+                self.screen_narrate(Phase::Acting, said.clone(), Some(&call.describe()));
+                self.screen_audit("denied-by-user", &call.describe());
+                if let Some(run) = &mut self.st.screen_run {
+                    run.observe(format!("The user denied this step: {}. Do not repeat it.", call.describe()));
+                }
+                self.screen_next();
+            }
+            self.dirty |= topic::AGENT;
+            return;
+        }
         if yes {
-            self.agent_tool(call);
+            let done = self.agent_tool(call);
+            self.st.chat.push((false, done));
         } else {
             self.st.chat.push((false, tr("All right, I will not do that.").into()));
         }
         self.dirty |= topic::AGENT;
     }
 
+    /// Start one screen task: narrate, look, plan, act, look again.
+    /// Only from a message the user sent while the screen agent is on;
+    /// simple local commands above never capture anything.
+    fn screen_start(&mut self, text: String) {
+        self.st.chat.push((true, text.clone()));
+        self.st.screen_gen += 1;
+        let limit = self.st.cfg.agent.screen_step_limit;
+        self.st.screen_run = Some(ScreenRun::new(text.clone(), limit));
+        self.st.agent_busy = true;
+        self.screen_audit("start", &text);
+        let seeing = if ledge_core::screen::sees_images(&self.st.cfg.agent) { tr("Looking at the screen.") } else { tr("Working from your words and the open windows.") };
+        self.screen_narrate(Phase::Seeing, seeing.into(), None);
+        self.open(What::Agent, None, None);
+        self.screen_look();
+        self.dirty |= topic::AGENT;
+    }
+
+    /// Ask the model for the next step, with a fresh look.
+    fn screen_look(&mut self) {
+        let Some(run) = self.st.screen_run.clone() else { return };
+        if !run.active {
+            return;
+        }
+        let windows: Vec<String> = self.st.wins.iter().map(|w| w.title.clone()).collect();
+        jobs::agent_screen(&self.link, self.st.screen_gen, self.st.cfg.agent.clone(), run, windows);
+    }
+
+    /// One look answered: narrate the plan, then run, ask about, or
+    /// refuse the one typed step it proposed, and look again.
+    pub fn screen_reply(&mut self, generation: u64, out: Result<jobs::ScreenAnswer, String>) {
+        if generation != self.st.screen_gen || !self.st.screen_run.as_ref().is_some_and(|r| r.active) {
+            return; // Stopped or replaced: the late answer is dropped.
+        }
+        let answer = match out {
+            Err(e) => {
+                self.st.chat.push((false, e.clone()));
+                self.screen_finish(Phase::Failed, e);
+                return;
+            }
+            Ok(a) => a,
+        };
+        if answer.saw {
+            self.screen_audit("screenshot", "sent to the chosen model for this step; not saved");
+        }
+        if let Some(note) = answer.note {
+            let first = self.st.screen_run.as_ref().is_some_and(|r| r.taken == 0 && r.observations.is_empty());
+            if first {
+                self.screen_narrate(Phase::Seeing, tr(note).into(), None);
+            }
+        }
+        let reply = answer.reply;
+        let Some(call) = reply.call else {
+            let final_words = done_text(&reply.text).unwrap_or(reply.text.trim()).to_string();
+            let final_words = if final_words.is_empty() { tr("Done.").into() } else { final_words };
+            self.st.chat.push((false, final_words.clone()));
+            self.screen_finish(Phase::Done, final_words);
+            return;
+        };
+        if !reply.text.trim().is_empty() {
+            let plan = done_text(&reply.text).unwrap_or(reply.text.trim()).to_string();
+            self.screen_narrate(Phase::Thinking, plan, None);
+        }
+        let within = self.st.screen_run.as_mut().is_some_and(|r| r.take_step());
+        if !within {
+            let limit = self.st.screen_run.as_ref().map_or(0, |r| r.limit);
+            let said = format!("{} {} {}. {}", tr("I stopped at the step limit of"), limit, tr("steps"), tr("Ask me to carry on if you want more."));
+            self.st.chat.push((false, said.clone()));
+            self.screen_finish(Phase::Done, said);
+            return;
+        }
+        match screen_decide(&self.st.cfg.agent, &call) {
+            Decision::Allow => self.screen_act(call),
+            Decision::Ask => {
+                let said = format!("{}: {}", tr("Waiting for your yes"), call.describe());
+                self.screen_narrate(Phase::Acting, said, Some(&call.describe()));
+                self.screen_audit("ask", &call.describe());
+                self.st.agent_pending = Some(call);
+                self.open(What::Agent, None, None);
+            }
+            Decision::Deny => {
+                let said = format!("{}: {}", tr("I am not allowed to do that"), call.describe());
+                self.screen_narrate(Phase::Acting, said.clone(), Some(&call.describe()));
+                self.screen_audit("denied", &call.describe());
+                if let Some(run) = &mut self.st.screen_run {
+                    run.observe(format!("Not allowed, and never will be in this task: {}. Choose another way or finish.", call.describe()));
+                }
+                self.screen_next();
+            }
+        }
+        self.dirty |= topic::AGENT;
+    }
+
+    /// Run one allowed typed step, narrate what happened, look again.
+    fn screen_act(&mut self, call: ToolCall) {
+        let what = call.describe();
+        self.screen_narrate(Phase::Acting, what.clone(), Some(&what));
+        let result = self.agent_tool(call);
+        self.screen_audit("tool", &what);
+        // The result is shown in the panel, but only the step itself is
+        // audited: a read file's words do not belong in the log.
+        let shown: String = result.chars().take(240).collect();
+        self.screen_narrate(Phase::Acting, shown, Some(&what));
+        if let Some(run) = &mut self.st.screen_run {
+            run.observe(format!("{what} -> {result}"));
+        }
+        self.screen_next();
+    }
+
+    fn screen_next(&mut self) {
+        if !self.st.screen_run.as_ref().is_some_and(|r| r.active) {
+            return;
+        }
+        self.screen_narrate(Phase::Seeing, tr("Looking again.").into(), None);
+        self.screen_look();
+        self.dirty |= topic::AGENT;
+    }
+
+    /// End the task with its final narration, in the panel, aloud when
+    /// asked, and in the audit log. The plan stays on show.
+    fn screen_finish(&mut self, phase: Phase, text: String) {
+        if let Some(run) = &mut self.st.screen_run {
+            run.finish(phase, text.clone());
+        }
+        self.st.agent_busy = false;
+        self.st.agent_pending = None;
+        self.st.agent_status = format!("{}: {}", tr(phase.label()), text);
+        self.screen_audit(phase.event(), &text);
+        self.screen_speak(&text);
+        self.dirty |= topic::AGENT;
+    }
+
+    /// The kill switch, in the panel and from Settings. A look already
+    /// in flight may still answer, but its generation no longer matches,
+    /// so nothing it proposes ever runs.
+    pub fn agent_stop(&mut self) {
+        if !self.st.screen_run.as_ref().is_some_and(|r| r.active) {
+            return;
+        }
+        self.st.screen_gen += 1;
+        let said = tr("Stopped. Nothing more will run.").to_string();
+        self.st.chat.push((false, said.clone()));
+        self.screen_finish(Phase::Stopped, said);
+    }
+
+    /// One live narration line: panel, status, audit log, and aloud
+    /// when the narrate setting is on. `audit` names what the log may
+    /// keep when the line itself could carry private words.
+    fn screen_narrate(&mut self, phase: Phase, text: String, audit: Option<&str>) {
+        let added = self.st.screen_run.as_mut().is_some_and(|r| r.narrate(phase, text.clone()));
+        if !added {
+            return;
+        }
+        self.st.agent_status = format!("{}: {}", tr(phase.label()), text);
+        self.screen_audit(phase.event(), audit.unwrap_or(&text));
+        self.screen_speak(&text);
+        self.dirty |= topic::AGENT;
+    }
+
+    fn screen_speak(&mut self, text: &str) {
+        if self.st.cfg.agent.screen_narrate {
+            jobs::narrate(&self.st.cfg.agent, text.to_string());
+        }
+    }
+
+    /// Append one line to the screen agent's audit log, in Ledge's own
+    /// data folder. Intent, decisions and steps; never the screenshot,
+    /// a key, or file contents.
+    fn screen_audit(&mut self, event: &str, detail: &str) {
+        use std::io::Write;
+        let dir = ledge_platform::util::data_dir().join("agent");
+        let _ = std::fs::create_dir_all(&dir);
+        let line = ledge_core::screen::audit_line(ledge_platform::util::now(), event, detail);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(dir.join("screen-audit.log")) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
     /// Do the one thing that was allowed, and say plainly what happened.
-    fn agent_tool(&mut self, call: ToolCall) {
+    /// The caller shows the words: a chat bubble, or a screen task's
+    /// narration and next observation.
+    fn agent_tool(&mut self, call: ToolCall) -> String {
         let done = match call.name.as_str() {
             "open_app" => {
                 let want = call.arg.to_lowercase();
@@ -189,12 +399,84 @@ impl App {
             }
             _ => tr("I am not allowed to do that").into(),
         };
-        self.st.chat.push((false, done));
         self.dirty |= topic::AGENT;
+        done
+    }
+
+    /// Preview the chosen voice in Settings: the sample in the selected
+    /// language, through the chosen engine. The click is the consent, so
+    /// it speaks even when spoken replies are off.
+    pub fn voice_preview(&mut self, voice: Option<String>) {
+        if self.st.voice_preview_busy {
+            return;
+        }
+        self.st.voice_preview_busy = true;
+        self.st.voice_preview = tr("Speaking the sample…").into();
+        self.dirty |= topic::VIEW;
+        jobs::preview_voice(&self.link, self.st.cfg.agent.clone(), voice);
+    }
+
+    pub fn voice_preview_done(&mut self, out: Result<String, String>) {
+        self.st.voice_preview_busy = false;
+        self.st.voice_preview = out.unwrap_or_else(|e| e);
+        self.dirty |= topic::VIEW;
+    }
+
+    /// The speech-to-text test in Settings: record five seconds, then show
+    /// what the chosen engine heard. The transcript is never sent as a
+    /// command and no wake word is needed. When the microphone is not
+    /// already open, the click opens it for the test alone and it closes
+    /// again after, whatever the assistant settings say.
+    pub fn voice_test_start(&mut self) {
+        if !self.st.voice_test.start() {
+            return;
+        }
+        if self.mic.is_none() {
+            let cfg = &self.st.cfg.agent;
+            self.mic = Some(mic::start(self.link.post(jobs::Msg::Voice), Voice::PushToTalk, cfg.sensitivity, cfg.silence_ms));
+            self.voice_test_mic = true;
+        }
+        if let Some(m) = &self.mic {
+            m.send(mic::Cmd::RecordFor(VoiceTest::RECORD_MS));
+        }
+        self.dirty |= topic::VIEW | topic::AGENT;
+    }
+
+    pub fn voice_test_cancel(&mut self) {
+        self.st.voice_test.cancel();
+        if let Some(m) = &self.mic {
+            m.send(mic::Cmd::CancelRecording);
+        }
+        self.voice_test_close_mic();
+        self.dirty |= topic::VIEW | topic::AGENT;
+    }
+
+    pub fn voice_test_done(&mut self, out: Result<String, String>) {
+        // Silence and errors both land here as a clear failed test.
+        let out = out.map_err(|e| if e == tr("I did not catch that") { tr("I did not catch that. Speak closer to the microphone and try again.").to_string() } else { e });
+        self.st.voice_test.finish(out);
+        self.voice_test_close_mic();
+        self.dirty |= topic::VIEW;
+    }
+
+    /// Close a microphone opened only for the test, then let the settings
+    /// decide again. A borrowed microphone stays as it was.
+    fn voice_test_close_mic(&mut self) {
+        if self.voice_test_mic {
+            if let Some(m) = &self.mic {
+                m.send(mic::Cmd::Stop);
+            }
+            self.mic = None;
+            self.voice_test_mic = false;
+        }
+        self.sync_mic();
     }
 
     /// The mic button in the panel.
     pub fn agent_mic(&mut self) {
+        if self.st.voice_test.busy() {
+            return;
+        }
         let cfg = self.st.cfg.agent.clone();
         if cfg.voice == Voice::Off {
             self.st.chat.push((false, tr("Voice is off. Choose how I should listen in Settings, under AI agent.").into()));
@@ -219,6 +501,12 @@ impl App {
     /// Start or stop the microphone so it matches the settings exactly. Called after
     /// every settings change; off means the device is closed, not just ignored.
     pub fn sync_mic(&mut self) {
+        // A test recording owns the microphone until the sample is in; a
+        // settings change mid-test must not tune or close it. The test
+        // calls back here when it ends, so the settings still win after.
+        if self.st.voice_test == VoiceTest::Recording {
+            return;
+        }
         let cfg = &self.st.cfg.agent;
         let want = cfg.enabled && cfg.mic_on && cfg.voice != Voice::Off;
         match (&self.mic, want) {
@@ -245,25 +533,45 @@ impl App {
                     _ => String::new(),
                 };
             }
-            mic::Event::Speaking => self.st.agent_status = tr("Listening to you…").into(),
+            mic::Event::Speaking => {
+                if !self.st.voice_test.busy() {
+                    self.st.agent_status = tr("Listening to you…").into();
+                }
+            }
             mic::Event::Utterance(wav) => {
-                self.st.agent_status = tr("Turning speech into text…").into();
-                jobs::transcribe(&self.link, self.st.cfg.agent.clone(), wav);
+                if self.st.voice_test.recorded() {
+                    // The test sample: transcribe it for Settings only.
+                    jobs::transcribe_test(&self.link, self.st.cfg.agent.clone(), wav);
+                    self.voice_test_close_mic();
+                } else {
+                    self.st.agent_status = tr("Turning speech into text…").into();
+                    jobs::transcribe(&self.link, self.st.cfg.agent.clone(), wav);
+                }
             }
             mic::Event::Stopped => {
                 self.mic = None;
+                self.voice_test_mic = false;
+                if self.st.voice_test == VoiceTest::Recording {
+                    self.st.voice_test.fail(tr("The microphone stopped before the sample was recorded. Try the test again.").into());
+                }
                 if !self.st.agent_busy {
                     self.st.agent_status.clear();
                 }
             }
             mic::Event::Failed(why) => {
                 self.mic = None;
+                self.voice_test_mic = false;
                 self.st.agent_status.clear();
-                self.st.chat.push((false, why));
-                self.open(What::Agent, None, None);
+                if self.st.voice_test.busy() {
+                    // The test shows its own error; no chat, no panel jump.
+                    self.st.voice_test.fail(why);
+                } else {
+                    self.st.chat.push((false, why));
+                    self.open(What::Agent, None, None);
+                }
             }
         }
-        self.dirty |= topic::AGENT;
+        self.dirty |= topic::AGENT | topic::VIEW;
     }
 
     pub fn transcript(&mut self, out: Result<String, String>) {

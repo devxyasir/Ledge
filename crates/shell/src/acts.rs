@@ -205,12 +205,50 @@ impl App {
                 // close(false) only puts our own panel/menu away; it does
                 // not touch the corner, its mask or the windows below.
                 self.close(false);
-                // The shell's own ToggleDesktop: it minimises everything, and
-                // the next click brings back what it put away. The bar stays.
+                // By hand first, verified window by window: the shell's
+                // ToggleDesktop reports success and does nothing while
+                // the Windows taskbar is hidden, so it is only asked
+                // when there is nothing to move by hand. The next click
+                // brings back what was put away. The bar stays.
                 let done = wins::toggle_desktop();
+                // Where it came from, so the Settings test button's
+                // result can be told from a corner press: the corner
+                // sends a zero-size `from` at the press point, the test
+                // button its own rect, the menu and agent theirs.
+                let screen = self.screens.iter().find(|s| s.m.id == at.monitor);
+                let (visible, rect, mask) = match screen {
+                    Some(s) => (s.corner_visible(&self.st), s.corner_rect(&self.st), s.corner_mask(&self.st)),
+                    None => (false, ledge_core::rect(0.0, 0.0, 0.0, 0.0), (0, 0, 0, 0)),
+                };
                 crate::corner_log::trace(format!(
-                    "act show_desktop trial={} ok={} com_stage={} com_code=0x{:08x} manual={} restored={}",
-                    self.run.trial, done.ok, done.com_stage, done.com_code as u32, done.manual, done.restored
+                    "act show_desktop edge={:?} trial={} ok={} method={} com_stage={} com_code=0x{:08x} manual={} candidates={} remaining={} verified={} restored={} debounced={} at=({:.1},{:.1}) from=({:.1},{:.1},{:.1}x{:.1}) slot={:?} corner_visible={visible} corner_rect=({:.1},{:.1},{:.1}x{:.1}) mask_px=({},{},{},{})",
+                    self.st.cfg.bar.edge,
+                    self.run.trial,
+                    done.ok,
+                    done.method,
+                    done.com_stage,
+                    done.com_code as u32,
+                    done.manual,
+                    done.candidates,
+                    done.remaining,
+                    done.verified,
+                    done.restored,
+                    done.debounced,
+                    at.x,
+                    at.y,
+                    at.from.x,
+                    at.from.y,
+                    at.from.w,
+                    at.from.h,
+                    at.slot,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    mask.0,
+                    mask.1,
+                    mask.2,
+                    mask.3
                 ));
                 if !done.ok {
                     self.say(tr("Show desktop did not work"), "");
@@ -379,10 +417,28 @@ impl App {
             }
             Act::AgentSend => self.submit(Field::Agent),
             Act::AgentMic => self.agent_mic(),
+            Act::VoicePreview(voice) => self.voice_preview(voice),
+            Act::VoiceTestStart => self.voice_test_start(),
+            Act::VoiceTestCancel => self.voice_test_cancel(),
+            Act::SetupAsk(item) => self.setup_ask(item, false),
+            Act::SetupRepair(item) => self.setup_ask(item, true),
+            Act::SetupBack => self.setup_back(),
+            Act::SetupStart(item) => self.setup_start(item),
+            Act::SetupCancel => self.setup_cancel(),
+            Act::SetupUse(item) => self.setup_use(item),
+            Act::SetupCheck => self.setup_check(),
+            Act::SetupOpenLog => self.setup_open_log(),
+            Act::SettingsSearchClear => {
+                self.st.drafts.insert(Field::SettingsSearch, ledge_core::edit::TextBox::default());
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
             Act::AgentApprove(yes) => self.agent_approve(yes),
+            Act::AgentStop => self.agent_stop(),
             Act::AgentClear => {
+                self.agent_stop();
                 self.st.chat.clear();
                 self.st.agent_pending = None;
+                self.st.screen_run = None;
                 self.dirty |= topic::AGENT;
             }
             Act::AgentKeyDelete => {
