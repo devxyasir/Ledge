@@ -5,7 +5,16 @@ pub const EXPLORER: &str = "Microsoft.Windows.Explorer";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Task {
+    /// The group this icon stands for: the app id, or, when browser icons
+    /// are split per profile, the app id with its profile folder (see
+    /// `profiles::group_key`). Unique on the bar.
     pub id: String,
+    /// The app behind the icon, for its name, picture, pin and launching.
+    /// The same as `id` unless the icon is one profile of a browser.
+    pub app: String,
+    /// The browser profile this icon stands for, only when icons are
+    /// split per profile. An empty folder means the profile is unknown.
+    pub profile: Option<crate::profiles::Group>,
     pub windows: Vec<isize>,
     pub pinned: bool,
 }
@@ -13,23 +22,112 @@ pub struct Task {
 /// `order` is the user's arrangement and survives between calls; new apps go to its end.
 /// `windows` are `(window, app id)`, front to back.
 pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, String)], hidden: &[String]) -> Vec<Task> {
-    let mut seen = std::collections::HashSet::new();
-    order.retain(|id| (pins.contains(id) || windows.iter().any(|w| w.1 == *id)) && seen.insert(id.clone()));
-    for p in pins {
-        if !order.contains(p) {
+    let windows: Vec<(isize, String, Option<crate::profiles::Group>)> = windows.iter().map(|(h, id)| (*h, id.clone(), None)).collect();
+    arrange_grouped(order, pins, &windows, hidden, false)
+}
+
+/// Like `arrange`, but a browser's windows can stand as one icon per
+/// profile. `windows` are `(window, app id, profile group)`, front to
+/// back; the group is `Some` for every Chrome, Edge and Brave window,
+/// with an empty folder when its profile is unknown. With
+/// `per_profile` off this is exactly `arrange`: one icon per app.
+/// Pins and hidden apps always name apps, never profile groups: a
+/// pinned browser with windows open is represented by its profile
+/// icons in the pin's place, and comes back as one plain icon when its
+/// last window closes.
+pub fn arrange_grouped(order: &mut Vec<String>, pins: &[String], windows: &[(isize, String, Option<crate::profiles::Group>)], hidden: &[String], per_profile: bool) -> Vec<Task> {
+    use crate::profiles::{app_of_group, dir_order, group_key};
+    // Every group that has windows, with the app and profile behind it.
+    let mut groups: Vec<(String, String, Option<crate::profiles::Group>)> = vec![];
+    for (_, app, group) in windows {
+        let key = group_key(app, group.as_ref(), per_profile);
+        if !groups.iter().any(|g| g.0 == key) {
+            groups.push((key, app.clone(), if per_profile { group.clone() } else { None }));
+        }
+    }
+    let keys_of = |app: &str| -> Vec<String> {
+        let mut mine: Vec<&(String, String, Option<crate::profiles::Group>)> = groups.iter().filter(|g| g.1 == app).collect();
+        mine.sort_by_key(|g| g.2.as_ref().map_or((0, 0, String::new()), |p| dir_order(&p.dir)));
+        mine.iter().map(|g| g.0.clone()).collect()
+    };
+    let has_windows = |app: &str| groups.iter().any(|g| g.1 == app);
+    // Keep the arrangement, translating entries whose app is now shown
+    // differently (the split was switched on or off, or a pinned browser
+    // opened or closed): its groups take the entry's place.
+    let mut kept: Vec<String> = vec![];
+    for entry in order.iter() {
+        if groups.iter().any(|g| &g.0 == entry) || (pins.contains(entry) && !has_windows(entry)) {
+            if !kept.contains(entry) {
+                kept.push(entry.clone());
+            }
+        } else {
+            for key in keys_of(app_of_group(entry)) {
+                if !kept.contains(&key) {
+                    kept.push(key);
+                }
+            }
+        }
+    }
+    *order = kept;
+    for (i, p) in pins.iter().enumerate() {
+        // A pinned app with windows is its groups; without, the pin itself.
+        let entries = if has_windows(p) { keys_of(p) } else { vec![p.clone()] };
+        // One of its icons already stands somewhere: a further profile
+        // joins its siblings below, not the pin's place.
+        if entries.iter().any(|e| order.contains(e)) {
+            continue;
+        }
+        for entry in entries {
             // After the pin before it, so that pins keep their order when nothing was moved.
-            let i = pins.iter().position(|x| x == p).unwrap_or(0);
-            let at = pins[..i].iter().rev().find_map(|q| order.iter().position(|o| o == q)).map_or(0, |x| x + 1);
-            order.insert(at, p.clone());
+            let mut at = pins[..i].iter().rev().find_map(|q| order.iter().rposition(|o| app_of_group(o) == q.as_str())).map_or(0, |x| x + 1);
+            while order.get(at).is_some_and(|o| app_of_group(o) == p.as_str()) {
+                at += 1;
+            }
+            order.insert(at, entry);
         }
     }
-    // Older windows are at the back.
-    for (_, id) in windows.iter().rev() {
-        if !order.contains(id) {
-            order.push(id.clone());
+    // Older windows are at the back. A new group of an app already on the
+    // bar stands with its siblings, profiles in folder order.
+    for (_, app, group) in windows.iter().rev() {
+        let key = group_key(app, group.as_ref(), per_profile);
+        if order.contains(&key) {
+            continue;
+        }
+        let mine = dir_order(group.as_ref().map_or("", |g| g.dir.as_str()));
+        let at = order
+            .iter()
+            .position(|o| app_of_group(o) == app.as_str() && groups.iter().find(|g| &g.0 == o).and_then(|g| g.2.as_ref()).is_some_and(|p| dir_order(&p.dir) > mine))
+            .or_else(|| order.iter().rposition(|o| app_of_group(o) == app.as_str()).map(|x| x + 1));
+        match at {
+            Some(at) => order.insert(at, key),
+            None => order.push(key),
         }
     }
-    order.iter().filter(|id| !hidden.contains(id)).map(|id| Task { id: id.clone(), windows: windows.iter().filter(|w| w.1 == *id).map(|w| w.0).collect(), pinned: pins.contains(id) }).collect()
+    order
+        .iter()
+        .filter_map(|id| {
+            let (app, profile) = match groups.iter().find(|g| &g.0 == id) {
+                Some(g) => (g.1.clone(), g.2.clone()),
+                None => (id.clone(), None),
+            };
+            if hidden.contains(&app) {
+                return None;
+            }
+            let windows = windows.iter().filter(|w| group_key(&w.1, w.2.as_ref(), per_profile) == *id).map(|w| w.0).collect();
+            Some(Task { id: id.clone(), pinned: pins.contains(&app), app, profile, windows })
+        })
+        .collect()
+}
+
+/// Whether one app button stands on the bar of `monitor`.
+///
+/// With the per-screen filter off, every button stands everywhere: the
+/// behaviour the bar always had. With it on, an open app stands only on
+/// the screens its windows are on (`window_monitors`, one per window).
+/// A pinned app with no window is open nowhere, so it stays on every
+/// screen, ready to be started from any of them.
+pub fn shows_on_screen(per_screen: bool, window_monitors: &[isize], monitor: isize) -> bool {
+    !per_screen || window_monitors.is_empty() || window_monitors.contains(&monitor)
 }
 
 /// The window of an app to bring forward when one of its messages is clicked: the one in use, or else the
@@ -78,8 +176,9 @@ pub fn browser_name(exe: &str) -> Option<&'static str> {
 }
 
 /// Pins first and in their order, then the rest as it was. For when the pins become known after the open windows.
+/// A per-profile group key counts as its app's pin.
 pub fn pins_first(order: &mut [String], pins: &[String]) {
-    order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
+    order.sort_by_key(|id| pins.iter().position(|p| p == crate::profiles::app_of_group(id)).unwrap_or(pins.len()));
 }
 
 /// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`.
@@ -181,6 +280,19 @@ mod tests {
         assert_eq!(to_show(&[1, 2], 2), Some(2));
     }
     #[test]
+    fn open_apps_can_belong_to_one_screen() {
+        // Off: the old behaviour, everything everywhere.
+        assert!(shows_on_screen(false, &[2], 1));
+        assert!(shows_on_screen(false, &[], 1));
+        // On: an open app only where its windows are; one window on
+        // each screen puts it on both.
+        assert!(shows_on_screen(true, &[1], 1));
+        assert!(!shows_on_screen(true, &[2], 1));
+        assert!(shows_on_screen(true, &[2, 1], 1) && shows_on_screen(true, &[2, 1], 2));
+        // A pinned app with no window stays on every screen.
+        assert!(shows_on_screen(true, &[], 1) && shows_on_screen(true, &[], 2));
+    }
+    #[test]
     fn pins_first_then_open_ones() {
         let mut o = vec![];
         let w = [(1, "x".to_string()), (2, "b".into()), (3, "y".into()), (4, "x".into())];
@@ -192,6 +304,66 @@ mod tests {
         let t = arrange(&mut o, &s(&["a", "c", "b"]), &w[..2], &[]);
         assert_eq!(ids(&t), "xacb");
         assert_eq!(ids(&arrange(&mut o, &s(&["a"]), &w, &s(&["x"]))), "aby");
+    }
+    #[test]
+    fn browser_profiles_split_only_when_asked() {
+        use crate::profiles::Group;
+        let g = |dir: &str| Some(Group { browser: "Chrome".into(), dir: dir.into() });
+        // Front to back: Personal, Work, unknown profile, Notes.
+        let w = vec![(1, "chrome".to_string(), g("Profile 2")), (2, "chrome".into(), g("Default")), (3, "chrome".into(), g("")), (4, "notes".into(), None)];
+        let pins = s(&["notes", "chrome", "mail"]);
+        // Default: one icon per browser, exactly as before.
+        let mut o = vec![];
+        let t = arrange_grouped(&mut o, &pins, &w, &[], false);
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "chrome", "mail"]);
+        assert_eq!((t[1].id.as_str(), &t[1].profile, t[1].windows.as_slice(), t[1].pinned), ("chrome", &None, [1, 2, 3].as_slice(), true));
+        // Per profile: the pin's place holds Work, Personal, unknown, in
+        // folder order; each icon knows its app and only its windows.
+        let mut o = vec![];
+        let t = arrange_grouped(&mut o, &pins, &w, &[], true);
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "chrome", "chrome", "chrome", "mail"]);
+        let dirs: Vec<&str> = t[1..4].iter().map(|t| t.profile.as_ref().unwrap().dir.as_str()).collect();
+        assert_eq!(dirs, ["Default", "Profile 2", ""]);
+        assert_eq!(t[1].windows, [2]);
+        assert_eq!(t[2].windows, [1]);
+        assert_eq!(t[3].windows, [3]);
+        assert!(t[1..4].iter().all(|t| t.pinned && t.id != t.app));
+        assert_eq!((t[0].id.as_str(), t[4].windows.len()), ("notes", 0));
+        // Switching back merges them where they stood, no duplicate pin.
+        let t = arrange_grouped(&mut o, &pins, &w, &[], false);
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "chrome", "mail"]);
+        assert_eq!(t[1].windows, [1, 2, 3]);
+        // And splitting again from the merged arrangement keeps the place.
+        let t = arrange_grouped(&mut o, &pins, &w, &[], true);
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "chrome", "chrome", "chrome", "mail"]);
+        // The browser closing leaves its plain pinned icon in that place.
+        let t = arrange_grouped(&mut o, &pins, &w[3..], &[], true);
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "chrome", "mail"]);
+        assert_eq!((t[1].id.as_str(), &t[1].profile, t[1].windows.len()), ("chrome", &None, 0));
+        // Hiding the app hides every profile icon.
+        let mut o = vec![];
+        let t = arrange_grouped(&mut o, &pins, &w, &s(&["chrome"]), true);
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "mail"]);
+    }
+    #[test]
+    fn a_later_profile_joins_its_siblings() {
+        use crate::profiles::Group;
+        let g = |dir: &str| Some(Group { browser: "Edge".into(), dir: dir.into() });
+        let mut o = vec![];
+        let w = vec![(1, "edge".to_string(), g("Profile 2")), (2, "notes".into(), None)];
+        let t = arrange_grouped(&mut o, &[], &w, &[], true);
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "edge"]);
+        // The Default profile opens later: before Profile 2, not at the end.
+        let w = vec![(3, "edge".to_string(), g("Default")), (1, "edge".into(), g("Profile 2")), (2, "notes".into(), None)];
+        let t = arrange_grouped(&mut o, &[], &w, &[], true);
+        let dirs: Vec<&str> = t.iter().filter_map(|t| t.profile.as_ref().map(|p| p.dir.as_str())).collect();
+        assert_eq!(t.iter().map(|t| t.app.as_str()).collect::<Vec<_>>(), ["notes", "edge", "edge"]);
+        assert_eq!(dirs, ["Default", "Profile 2"]);
+        // Pins arriving late still lead, groups counting as their app.
+        let mut o = t.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        pins_first(&mut o, &s(&["edge"]));
+        assert_eq!(o[0], t[1].id);
+        assert_eq!(o[1], t[2].id);
     }
     #[test]
     fn a_helper_belongs_to_its_app() {

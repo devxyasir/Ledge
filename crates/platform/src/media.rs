@@ -15,6 +15,10 @@ type Manager = GlobalSystemMediaTransportControlsSessionManager;
 #[derive(Clone, Debug)]
 pub struct Track {
     pub app: String,
+    /// Which session of that app this is, when an app offers more than
+    /// one (two browser windows, say). Together with `app` it names
+    /// the player a command is for.
+    pub nth: usize,
     pub title: String,
     pub artist: String,
     pub cover: Option<Arc<Pixels>>,
@@ -46,24 +50,45 @@ impl PartialEq for Track {
             (a, b) => a.is_none() && b.is_none(),
         };
         same_cover
-            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_seek, self.sources)
-                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev, o.can_seek, o.sources)
+            && (&self.app, self.nth, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_seek, self.sources)
+                == (&o.app, o.nth, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev, o.can_seek, o.sources)
             && (self.now() - o.now()).abs() < 1.5
     }
 }
 
+/// Every player there is, and the one the pill follows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Players {
+    pub current: Option<Track>,
+    /// One per session with something to play, the current one included.
+    pub all: Vec<Track>,
+}
+
+/// One thing to tell a player.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    Toggle,
+    Next,
+    Prev,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     /// Sessions came or went; look again.
     Sessions,
-    /// Something about the current one changed.
+    /// Something about one of them changed.
     Changed,
-    /// Title or cover changed.
+    /// Title or cover changed somewhere; read them again.
     Song,
+    /// Title or cover of one named player changed.
+    SongFor(String, usize),
     Toggle,
     Next,
     Prev,
     Seek(f64),
+    /// Tell this player, not whichever one the pill follows: the app,
+    /// which of its sessions, and what to do. The pill follows it after.
+    For(String, usize, Control),
     /// Follow the next app that has something to play.
     Other,
 }
@@ -88,15 +113,15 @@ struct Watch {
     tokens: [i64; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
+    fn new(session: Session, tx: &Sender<Cmd>, app: String, nth: usize) -> Result<Watch> {
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
-                let _ = tx.send(c);
+                let _ = tx.send(c.clone());
                 Ok(())
             }
         };
-        let (a, b, c) = (send(Cmd::Song), send(Cmd::Changed), send(Cmd::Changed));
+        let (a, b, c) = (send(Cmd::SongFor(app, nth)), send(Cmd::Changed), send(Cmd::Changed));
         let tokens = [
             session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?,
             session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?,
@@ -113,7 +138,7 @@ impl Drop for Watch {
     }
 }
 
-fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<Track> {
+fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize, nth: usize) -> Result<Track> {
     let i = s.GetPlaybackInfo()?;
     let c = i.Controls()?;
     let t = s.GetTimelineProperties()?;
@@ -125,6 +150,7 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
     Ok(Track {
         app: s.SourceAppUserModelId()?.to_string(),
+        nth,
         title: song.0.clone(),
         artist: song.1.clone(),
         cover: song.2.clone(),
@@ -139,7 +165,7 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     })
 }
 
-pub fn start(post: Post<Option<Track>>) -> Sender<Cmd> {
+pub fn start(post: Post<Players>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
@@ -154,51 +180,121 @@ pub fn start(post: Post<Option<Track>>) -> Sender<Cmd> {
             let _ = send.send(Cmd::Sessions);
             Ok(())
         }));
-        let mut watch: Option<Watch> = None;
-        let mut picked: Option<String> = None;
-        let mut song = (String::new(), String::new(), None);
-        let mut last: Option<Track> = None;
+        type Song = (String, String, Option<Arc<Pixels>>);
+        // Every session is watched, not only the followed one, so each
+        // player can be shown and told what to do by name. `songs` stands
+        // beside `watched`, one entry per session.
+        let mut watched: Vec<Session> = vec![];
+        let mut _watches: Vec<Watch> = vec![];
+        let mut songs: Vec<Song> = vec![];
+        let mut picked: Option<(String, usize)> = None;
+        let mut last = Players::default();
         let mut cmd = Cmd::Sessions;
         loop {
             let all: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
             let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            if cmd == Cmd::Other && all.len() > 1 {
-                let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
-                picked = Some(name(&all[(at + 1) % all.len()]));
-            }
-            if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
-                if !same {
-                    watch = chosen.and_then(|c| Watch::new(c, &own).ok());
-                    cmd = Cmd::Song;
-                }
-            }
-            if let Some(w) = &watch {
-                let s = &w.session;
-                let _ = match cmd {
-                    Cmd::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
-                    Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
-                    Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
-                    Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
-                    _ => Ok(()),
-                };
-                if cmd == Cmd::Song {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
-                        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-                        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            song = (title, artist, new.map(Arc::new));
+            // Which session of its app each one is, in the order Windows lists them.
+            let nth = |at: usize| all[..at].iter().filter(|s| name(s) == name(&all[at])).count();
+            let find = |app: &str, n: usize| (0..all.len()).find(|&i| name(&all[i]) == app && nth(i) == n);
+            let mut reread: Vec<usize> = vec![];
+            if all != watched {
+                // Sessions came or went. Keep the songs of the ones that
+                // stayed, by app and number; read the new ones.
+                let old: Vec<((String, usize), Song)> = watched
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        (
+                            (name(s), {
+                                let n = watched[..i].iter().filter(|x| name(x) == name(s)).count();
+                                n
+                            }),
+                            songs.get(i).cloned().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                songs = (0..all.len())
+                    .map(|i| match old.iter().find(|(k, _)| *k == (name(&all[i]), nth(i))) {
+                        Some((_, song)) => song.clone(),
+                        None => {
+                            reread.push(i);
+                            Song::default()
                         }
+                    })
+                    .collect();
+                _watches = all.iter().enumerate().filter_map(|(i, s)| Watch::new(s.clone(), &own, name(s), nth(i)).ok()).collect();
+                watched = all.clone();
+            }
+            // The player the pill follows: the picked one while it is
+            // there, else the one Windows calls current.
+            let mut chosen = picked.as_ref().and_then(|(app, n)| find(app, *n)).or_else(|| m.GetCurrentSession().ok().and_then(|c| all.iter().position(|s| *s == c)));
+            if cmd == Cmd::Other && all.len() > 1 {
+                let at = chosen.map_or(0, |i| (i + 1) % all.len());
+                picked = Some((name(&all[at]), nth(at)));
+                chosen = Some(at);
+                reread.push(at);
+            }
+            let tell = |s: &Session, c: Control| {
+                let _ = match c {
+                    Control::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
+                    Control::Next => s.TrySkipNextAsync().map(|_| ()),
+                    Control::Prev => s.TrySkipPreviousAsync().map(|_| ()),
+                };
+            };
+            match &cmd {
+                Cmd::Toggle => {
+                    if let Some(s) = chosen.and_then(|i| all.get(i)) {
+                        tell(s, Control::Toggle);
                     }
                 }
-            } else {
-                song = Default::default();
+                Cmd::Next => {
+                    if let Some(s) = chosen.and_then(|i| all.get(i)) {
+                        tell(s, Control::Next);
+                    }
+                }
+                Cmd::Prev => {
+                    if let Some(s) = chosen.and_then(|i| all.get(i)) {
+                        tell(s, Control::Prev);
+                    }
+                }
+                Cmd::Seek(t) => {
+                    if let Some(s) = chosen.and_then(|i| all.get(i)) {
+                        let _ = s.TryChangePlaybackPositionAsync((t * TICKS) as i64);
+                    }
+                }
+                Cmd::For(app, n, c) => {
+                    if let Some(i) = find(app, *n) {
+                        tell(&all[i], *c);
+                        // The pill follows the player that was just told.
+                        picked = Some((app.clone(), *n));
+                        chosen = Some(i);
+                    }
+                }
+                Cmd::Song => reread.extend(0..all.len()),
+                Cmd::SongFor(app, n) => match find(app, *n) {
+                    Some(i) => reread.push(i),
+                    None => reread.extend(0..all.len()),
+                },
+                _ => {}
             }
-            let now = watch.as_ref().and_then(|w| read(&w.session, &song, all.len()).ok()).filter(|t| !t.title.is_empty());
+            reread.sort_unstable();
+            reread.dedup();
+            for i in reread {
+                let (Some(s), Some(song)) = (all.get(i), songs.get_mut(i)) else { continue };
+                if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
+                    let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+                    let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+                    let new = p.Thumbnail().ok().and_then(|t| cover(&t));
+                    // Keep the same picture object when nothing changed, so nothing is redrawn.
+                    let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
+                    if !keep {
+                        *song = (title, artist, new.map(Arc::new));
+                    }
+                }
+            }
+            let tracks: Vec<Track> = all.iter().enumerate().filter_map(|(i, s)| read(s, songs.get(i)?, all.len(), nth(i)).ok()).filter(|t| !t.title.is_empty()).collect();
+            let current = chosen.and_then(|i| tracks.iter().find(|t| t.app == name(&all[i]) && t.nth == nth(i)).cloned());
+            let now = Players { current, all: tracks };
             if now != last {
                 last = now.clone();
                 post(now);

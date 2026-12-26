@@ -394,6 +394,24 @@ pub fn recent(max: usize) -> Vec<(String, String, i64)> {
     }
     out
 }
+/// Remove the shortcuts Windows keeps for recent files, except the
+/// pinned files': those stay, so a clear never unpins. A shortcut
+/// whose target cannot be read goes too: it is not a pinned file we
+/// can name. The files themselves are never touched.
+pub fn clear_recent(pinned: &[String]) {
+    let Some(dir) = std::env::var_os("APPDATA") else { return };
+    let dir = PathBuf::from(dir).join(r"Microsoft\Windows\Recent");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if !p.extension().is_some_and(|x| x == "lnk") {
+            continue;
+        }
+        if link_target(&p.to_string_lossy()).is_some_and(|t| ledge_core::recents::is_pinned(pinned, &t)) {
+            continue;
+        }
+        let _ = std::fs::remove_file(p);
+    }
+}
 fn link_target(lnk: &str) -> Option<String> {
     unsafe {
         let i: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(lnk), None).ok()?;
