@@ -286,6 +286,43 @@ pub fn sha256(b: &[u8]) -> String {
     let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut sum) }.is_ok();
     sum.iter().filter(|_| ok).map(|b| format!("{b:02x}")).collect()
 }
+/// SHA-256 of a whole file, read in pieces so a 190 MB model is never
+/// held in memory just to check it. Empty when the file cannot be read
+/// or Windows cannot hash.
+pub fn sha256_file(path: &std::path::Path) -> String {
+    use std::io::Read;
+    use windows::Win32::Security::Cryptography::*;
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    unsafe {
+        let mut hash: BCRYPT_HASH_HANDLE = std::mem::zeroed();
+        if BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash, None, None, 0).is_err() {
+            return String::new();
+        }
+        let mut buf = [0u8; 64 * 1024];
+        let mut ok = true;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if BCryptHashData(hash, &buf[..n], 0).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let mut sum = [0u8; 32];
+        if ok && BCryptFinishHash(hash, &mut sum, 0).is_err() {
+            ok = false;
+        }
+        let _ = BCryptDestroyHash(hash);
+        sum.iter().filter(|_| ok).map(|b| format!("{b:02x}")).collect()
+    }
+}
 pub fn file_stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }

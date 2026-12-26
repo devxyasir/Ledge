@@ -32,6 +32,13 @@ pub enum Cmd {
     },
     /// Push-to-talk: start recording, or stop and send what was said.
     Record,
+    /// Record for this long, then hand the sample over: the speech-to-text
+    /// test in Settings, which must not wait for a second press. Even a
+    /// short or quiet sample is handed over, so the test shows exactly what
+    /// the chosen engine made of it.
+    RecordFor(u32),
+    /// Throw the current manual recording away without an utterance.
+    CancelRecording,
     Stop,
 }
 
@@ -80,6 +87,8 @@ fn run(rx: &Receiver<Cmd>, post: &Post<Event>, mut voice: Voice, sensitivity: f3
         let preroll = (rate as usize) * 3 / 10;
         let mut take: Vec<f32> = vec![];
         let mut manual = false;
+        // A timed test recording ends at this moment, second press or not.
+        let mut timed_until: Option<Instant> = None;
         let result = 'outer: loop {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
@@ -88,9 +97,23 @@ fn run(rx: &Receiver<Cmd>, post: &Post<Event>, mut voice: Voice, sensitivity: f3
                         voice = v;
                         gate = VoiceGate::new(sensitivity, silence_ms);
                         manual = false;
+                        timed_until = None;
                         take.clear();
                     }
+                    Cmd::RecordFor(ms) => {
+                        manual = true;
+                        timed_until = Some(Instant::now() + Duration::from_millis(u64::from(ms)));
+                        take.clear();
+                        post(Event::Speaking);
+                    }
+                    Cmd::CancelRecording => {
+                        manual = false;
+                        timed_until = None;
+                        take.clear();
+                        post(Event::Listening);
+                    }
                     Cmd::Record => {
+                        timed_until = None;
                         if manual {
                             manual = false;
                             if take.len() > rate as usize / 4 {
@@ -131,8 +154,10 @@ fn run(rx: &Receiver<Cmd>, post: &Post<Event>, mut voice: Voice, sensitivity: f3
                 level = (level / heard as f32).sqrt();
             }
             if manual {
-                if take.len() > rate as usize * MAX_SECONDS {
+                let timed_out = timed_until.is_some_and(|t| Instant::now() >= t);
+                if timed_out || take.len() > rate as usize * MAX_SECONDS {
                     manual = false;
+                    timed_until = None;
                     post(Event::Utterance(wav(&take, rate)));
                     take.clear();
                     post(Event::Listening);

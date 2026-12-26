@@ -137,3 +137,86 @@ fn request(req: &Request, so_far: &mut dyn FnMut(usize)) -> Result<Vec<u8>> {
         Ok(out)
     }
 }
+
+/// Why a file download did not finish. Cancel is its own answer, so the
+/// caller can say "cancelled" instead of dressing it up as a failure.
+pub enum DownloadError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Download one https file straight to `dest`, reporting bytes so far and
+/// the total when the server states one. The caller passes a `.part`
+/// path and renames it into place only after size and checksum checks,
+/// so a half download is never mistaken for the real file. Stops when
+/// `cancel` is set, when nothing arrives for 30 seconds, or when the
+/// whole download passes `limit`. The partial file is left for the
+/// caller to remove.
+pub fn download_to_file(
+    url: &str,
+    dest: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    limit: std::time::Duration,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> std::result::Result<u64, DownloadError> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering::SeqCst;
+    let failed = |why: String| DownloadError::Failed(why);
+    unsafe {
+        let wide: Vec<u16> = url.encode_utf16().collect();
+        let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, ..Default::default() };
+        WinHttpCrackUrl(&wide, 0, &mut u).map_err(|e| failed(format!("That download address could not be read ({e}).")))?;
+        if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+            return Err(failed("Downloads only travel over https.".into()));
+        }
+        let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
+        let path = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszUrlPath.0, wide.as_ptr_range().end.offset_from(u.lpszUrlPath.0) as usize));
+        let agent = HSTRING::from(concat!("Ledge/", env!("CARGO_PKG_VERSION")));
+        let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0)).map_err(|e| failed(format!("The download could not start ({e}).")))?;
+        // 30 seconds with nothing arriving means the connection is dead.
+        let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 10_000, 30_000);
+        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0)).map_err(|e| failed(format!("The download server could not be reached ({e}). Check the connection and retry.")))?;
+        let verb = HSTRING::from("GET");
+        let r = Handle::new(WinHttpOpenRequest(c.0, &verb, &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE)).map_err(|e| failed(format!("The download could not start ({e}).")))?;
+        WinHttpSendRequest(r.0, None, None, 0, 0, 0).map_err(|e| failed(format!("The download could not start ({e}). Check the connection and retry.")))?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|e| failed(format!("The download server did not answer ({e}). Check the connection and retry.")))?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())
+            .map_err(|e| failed(format!("The download server did not answer ({e}).")))?;
+        if code != 200 {
+            return Err(failed(format!("The download server answered HTTP {code}. Check the connection and retry.")));
+        }
+        // Total size, when the server states one. Redirects are followed
+        // by WinHttp itself, so this is the final file's length.
+        let mut total = None;
+        let mut head = [0u16; 64];
+        let mut head_len = (head.len() * 2) as u32;
+        if WinHttpQueryHeaders(r.0, WINHTTP_QUERY_CONTENT_LENGTH, None, Some(head.as_mut_ptr() as _), &mut head_len, std::ptr::null_mut()).is_ok() {
+            let text = String::from_utf16_lossy(&head[..head.iter().position(|c| *c == 0).unwrap_or(head.len())]);
+            total = text.trim().parse::<u64>().ok();
+        }
+        let mut file = std::fs::File::create(dest).map_err(|e| failed(format!("{} could not be written ({e}). Check free disk space and retry.", dest.display())))?;
+        let started = std::time::Instant::now();
+        let mut done = 0u64;
+        let mut b = [0u8; 64 * 1024];
+        loop {
+            if cancel.load(SeqCst) {
+                return Err(DownloadError::Cancelled);
+            }
+            if started.elapsed() > limit {
+                return Err(failed(format!("The download took longer than {} minutes and was stopped. Check the connection and retry.", limit.as_secs() / 60)));
+            }
+            let mut n = 0;
+            WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n).map_err(|e| failed(format!("The download stopped part way ({e}). Check the connection and retry.")))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&b[..n as usize]).map_err(|e| failed(format!("{} could not be written ({e}). Check free disk space and retry.", dest.display())))?;
+            done += u64::from(n);
+            progress(done, total);
+        }
+        file.sync_all().map_err(|e| failed(format!("{} could not be written ({e}). Check free disk space and retry.", dest.display())))?;
+        progress(done, total.or(Some(done)));
+        Ok(done)
+    }
+}

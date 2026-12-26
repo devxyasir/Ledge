@@ -148,6 +148,45 @@ pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
     }
 }
 
+/// The same PNG `save_png` writes, as bytes in memory: a screenshot for
+/// the screen agent never touches the disk.
+pub fn encode_png(p: &Pixels) -> Result<Vec<u8>> {
+    unsafe {
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        let f = wic()?;
+        let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, p.w * 4, &p.bgra)?;
+        let c = f.CreateFormatConverter()?;
+        c.Initialize(&bmp, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+        let s = f.CreateStream()?;
+        s.InitializeFromIStream(&stream)?;
+        let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        e.Initialize(&s, WICBitmapEncoderNoCache)?;
+        let mut fr = None;
+        e.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
+        let fr = fr.ok_or(Error::from(E_FAIL))?;
+        fr.Initialize(None)?;
+        fr.SetSize(p.w, p.h)?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        fr.SetPixelFormat(&mut fmt)?;
+        fr.WriteSource(&c, std::ptr::null())?;
+        fr.Commit()?;
+        e.Commit()?;
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME)?;
+        let len = stat.cbSize as usize;
+        if len == 0 || len > 64 * 1024 * 1024 {
+            return Err(E_FAIL.into());
+        }
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut out = vec![0u8; len];
+        let mut read = 0u32;
+        stream.Read(out.as_mut_ptr() as _, len as u32, Some(&mut read)).ok()?;
+        out.truncate(read as usize);
+        Ok(out)
+    }
+}
+
 /// Pixels of a GDI bitmap. Frees nothing.
 pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
     unsafe {
