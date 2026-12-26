@@ -220,6 +220,51 @@ pub fn nearest_slot(slots: &[Rect], allowed: &[bool], x: f32, y: f32) -> Option<
         .map(|(i, _)| i)
 }
 
+/// Wrap labelled chips into rows that fit `avail`, keeping order.
+/// Each chip keeps its own width, so a long name is never squeezed
+/// into an ellipsis to make room for its neighbours: it moves to
+/// the next row instead. Returns rows of item indices. A chip wider
+/// than the whole row stands alone, at its full width.
+pub fn chip_rows(widths: &[f32], avail: f32, gap: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        let need = if rows.last().is_some_and(|r: &Vec<usize>| !r.is_empty()) { used + gap + w } else { *w };
+        if need <= avail || rows.last().is_none_or(|r| r.is_empty()) {
+            if rows.is_empty() {
+                rows.push(Vec::new());
+            }
+            rows.last_mut().unwrap().push(i);
+            used = need;
+        } else {
+            rows.push(vec![i]);
+            used = *w;
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod chip_tests {
+    use super::*;
+    #[test]
+    fn provider_names_wrap_instead_of_truncating() {
+        // DeepSeek OpenAI OpenRouter Ollama Custom Claude Codex OpenCode
+        let widths = [92.0, 78.0, 104.0, 74.0, 80.0, 78.0, 76.0, 96.0];
+        let rows = chip_rows(&widths, 560.0, 6.0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.concat(), (0..8).collect::<Vec<_>>(), "every chip, in order, none dropped");
+        for row in &rows {
+            let total: f32 = row.iter().map(|i| widths[*i]).sum::<f32>() + 6.0 * (row.len() - 1) as f32;
+            assert!(total <= 560.0, "row fits at full chip widths: {total}");
+        }
+        // Short pickers stay on one row; an over-wide chip stands alone.
+        assert_eq!(chip_rows(&[60.0, 60.0], 200.0, 6.0), vec![vec![0, 1]]);
+        assert_eq!(chip_rows(&[300.0, 60.0], 200.0, 6.0), vec![vec![0], vec![1]]);
+        assert!(chip_rows(&[], 200.0, 6.0).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

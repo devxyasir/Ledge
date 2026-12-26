@@ -522,6 +522,56 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
         q.left < r && q.right > l && q.top < b && q.bottom > t
     }
 }
+
+/// Windows' own overlays standing on screen now: the snipping
+/// toolbar, quick settings and their kin, as monitor and rectangle
+/// (`left, top, right, bottom`). Only windows that could be one are
+/// asked who they are, so this stays cheap enough for every look
+/// around; the show and hide events in `watch` are what make it
+/// timely, this only says what is there.
+pub fn system_overlays() -> Vec<(isize, (i32, i32, i32, i32))> {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::with_capacity(256);
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
+    }
+    let mut out = Vec::new();
+    for h in all {
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || cloaked(h) {
+                continue;
+            }
+            let class = class(h);
+            let lower = class.to_ascii_lowercase();
+            // Every known overlay wears one of these classes; anything
+            // else is not asked, which keeps ordinary apps out of it.
+            if lower != "windows.ui.core.corewindow" && !lower.contains("snipper") && !lower.contains("screenclipping") {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == 0 || pid == GetCurrentProcessId() {
+                continue;
+            }
+            let exe = process_path(pid).unwrap_or_default();
+            let aumid = window_aumid(h).unwrap_or_else(|| process_aumid(pid).unwrap_or_default());
+            if ledge_core::overlay::classify(&exe, &class, &aumid).is_none() {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+                continue;
+            }
+            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+            out.push((monitor, (r.left, r.top, r.right, r.bottom)));
+        }
+    }
+    out
+}
+
 /// Windows itself says a full-screen game is running.
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
@@ -590,8 +640,26 @@ pub fn watch(post: Post<Change>) {
                 MOVED.set(Some(now));
                 Change::Moved
             }
-            EVENT_OBJECT_SHOW => {
-                if !matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE => {
+                // A system overlay came or went (the snipping toolbar
+                // above all): look around again, so the bar ducks out
+                // of its way and comes back after. The class check
+                // here is only a cheap gate; `system_overlays` decides.
+                let lower = class(h).to_ascii_lowercase();
+                if lower == "windows.ui.core.corewindow" || lower.contains("snipper") || lower.contains("screenclipping") {
+                    let now = Instant::now();
+                    if SHOWN.get().is_some_and(|t| now - t < MOVES) {
+                        return;
+                    }
+                    SHOWN.set(Some(now));
+                    POST.with_borrow(|p| {
+                        if let Some(p) = p {
+                            p(Change::List)
+                        }
+                    });
+                    return;
+                }
+                if ev == EVENT_OBJECT_HIDE || !matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
                     return;
                 }
                 // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
@@ -632,7 +700,7 @@ pub fn watch(post: Post<Change>) {
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
+            (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
         ] {
             SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
