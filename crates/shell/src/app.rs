@@ -10,11 +10,11 @@ use crate::views::topic;
 use crate::win::{self, Call, Ev};
 use ledge_compose::{Bitmap, Gfx};
 use ledge_core::agents::{Agent, Phase};
-use ledge_core::color::{Color, Palette};
-use ledge_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use ledge_core::color::Palette;
+use ledge_core::config::{Agents, BrowserIcons, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
 use ledge_core::edit::TextBox;
 use ledge_core::i18n::tr;
-use ledge_core::release::{Memory, News, Version};
+use ledge_core::release::{Check, Memory, News, Version};
 use ledge_core::stash::StashKind;
 use ledge_core::store::{self, KeptTimer};
 use ledge_core::tray_menu::{self, Foreground, MenuFocus};
@@ -83,7 +83,13 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// A scrollbar arrow is being held down: step again.
+    ScrollRepeat,
 }
+
+/// Change stamps for the two agent sources: T3 Code's database and the
+/// hook event files.
+type AgentStamps = (Option<(u64, std::time::SystemTime)>, Option<(usize, u64, std::time::SystemTime)>);
 
 struct TrayMenu {
     window: isize,
@@ -160,8 +166,9 @@ pub struct App {
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
-    /// When T3 Code last wrote something.
-    agents_at: Option<(u64, std::time::SystemTime)>,
+    /// When T3 Code and the hook event files last changed; `None` forces a
+    /// fresh read (start, or the Agents setting changed).
+    agents_at: Option<AgentStamps>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
     /// Where it is, on which input window.
@@ -179,6 +186,10 @@ pub struct App {
     pub focus_name: String,
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
+    /// Until when a preview panel that a card was just dragged in
+    /// stays open even though the pointer has left it: the drop gets
+    /// a short grace, and pointing back at the panel cancels it.
+    pub preview_grace_until: Option<Instant>,
     /// Whose keyboard it was before a panel took it.
     before: isize,
     active: bool,
@@ -245,9 +256,7 @@ impl App {
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
-        st.claude_ready = crate::install::claude_ready();
-        st.opencode_ready = crate::install::hook_connected(ledge_core::hooks::Tool::OpenCode);
-        st.antigravity_ready = crate::install::hook_connected(ledge_core::hooks::Tool::Antigravity);
+        crate::install::refresh_detect(&mut st);
         st.autostart = crate::install::autostart();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
@@ -287,6 +296,7 @@ impl App {
             focus: None,
             focus_name: String::new(),
             soft: false,
+            preview_grace_until: None,
             before: 0,
             passing: None,
             active: false,
@@ -579,7 +589,13 @@ impl App {
             Tick::Cover => taskbar::cover(),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
-                if self.soft {
+                // Never while a preview card is being dragged: the
+                // panel is pinned until the drop, which schedules the
+                // grace itself. A grace still running is waited out.
+                if self.st.preview_drag.is_some() || matches!(self.grab, crate::input::Grab::Preview { .. }) {
+                } else if let Some(left) = self.preview_grace_until.and_then(|until| until.checked_duration_since(Instant::now())).filter(|left| !left.is_zero()) {
+                    self.after(Tick::Unhover, left.as_millis() as u64);
+                } else if self.soft {
                     self.close(false);
                 }
             }
@@ -639,21 +655,33 @@ impl App {
                 jobs::limits(&self.link, &self.st.cfg.ai);
                 self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
             }
-            Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
-                let now = ledge_platform::agents::root().and_then(|r| ledge_platform::agents::stamp(&r));
-                if now != self.agents_at {
-                    self.agents_at = now;
-                    jobs::agents(&self.link);
+            Tick::Agents => {
+                // Hook agents report whether or not T3 Code alerts are on:
+                // connecting them was the consent. Only the stamps are
+                // asked every two seconds; the files are read on change.
+                let t3 = self.st.cfg.alerts.agents != Agents::Off;
+                let stamp = (t3.then(|| ledge_platform::agents::root().and_then(|r| ledge_platform::agents::stamp(&r))).flatten(), ledge_platform::agents::hook_stamp(&crate::install::agents_dir()));
+                if self.agents_at.as_ref() != Some(&stamp) {
+                    self.agents_at = Some(stamp);
+                    jobs::agents(&self.link, t3);
+                }
+                // Done leaves the pill after 8 seconds and stale Working
+                // ages to Idle, even when no file changes.
+                if self.st.agents.iter().flatten().any(|a| matches!(a.phase, Phase::Done | Phase::Working)) {
+                    self.dirty |= topic::PILL;
+                    if self.panel() == Some(&What::Agent) {
+                        self.dirty |= topic::AGENT;
+                    }
                 }
                 self.after(Tick::Agents, 2000);
             }
-            Tick::Agents => {
-                (self.agents_at, self.st.agents) = (None, None);
-                self.dirty |= topic::APPS | topic::PILL;
-            }
             Tick::Update => {
-                if self.st.cfg.general.update_mode != ledge_core::config::UpdateMode::Off && !self.st.update.busy() {
-                    crate::update::look(&self.link);
+                // The clock's check. It keeps its appointment even when a
+                // check or an install is already running, so the rhythm
+                // does not die; Off is the only thing that stops it, and
+                // switching back on starts it again (see `set`).
+                if self.st.cfg.general.update_mode != ledge_core::config::UpdateMode::Off {
+                    self.check_for_update(false);
                     self.after(Tick::Update, LOOK);
                 }
             }
@@ -671,6 +699,7 @@ impl App {
             }
             Tick::TrayClick => self.tray_click = None,
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::ScrollRepeat => self.scroll_repeat(),
         }
     }
 
@@ -801,9 +830,17 @@ impl App {
         still
     }
     /// Let the icon of an app feel something, wherever it can be seen.
+    /// `id` may be an app or one of its per-profile groups; an app pokes
+    /// every icon it stands as.
     pub fn poke(&mut self, id: &str, p: Poke) {
+        let mut keys: Vec<String> = self.st.tasks.iter().filter(|t| t.id == id || t.app == id).map(|t| t.id.clone()).collect();
+        if keys.is_empty() {
+            keys.push(id.into());
+        }
         for s in self.screens.iter_mut().filter(|s| s.side == Side::Here) {
-            let _ = s.with(&self.st, self.motion, Slot::Bar(Island::Apps), |cx, s| s.page.poke(cx, id, p));
+            for key in &keys {
+                let _ = s.with(&self.st, self.motion, Slot::Bar(Island::Apps), |cx, s| s.page.poke(cx, key, p));
+            }
         }
     }
     /// The icon hops until the app has a new window, or it takes too long.
@@ -815,7 +852,12 @@ impl App {
         self.later(Tick::Hop, 0);
     }
     fn open_windows(&self, id: &str) -> usize {
-        self.st.tasks.iter().find(|t| t.id == id).map_or(0, |t| t.windows.len())
+        // An app id counts every profile icon's windows; a group key
+        // counts only its own.
+        match self.st.tasks.iter().find(|t| t.id == id && t.app != id) {
+            Some(t) => t.windows.len(),
+            None => self.st.tasks.iter().filter(|t| t.app == id).map(|t| t.windows.len()).sum(),
+        }
     }
     fn hop(&mut self) {
         let mut list = std::mem::take(&mut self.starting);
@@ -852,7 +894,9 @@ impl App {
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
-            Msg::Track(t) => {
+            Msg::Track(players) => {
+                let t = players.current.clone();
+                st.players = players.all;
                 let new = t.as_ref().and_then(|t| t.cover.clone());
                 match new {
                     Some(p) => {
@@ -900,7 +944,14 @@ impl App {
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => self.tray_foreground(false),
-            Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+            Msg::Windows(wins::Change::Moved) => {
+                self.after(Tick::Look, 60);
+                if self.st.cfg.bar.apps_per_screen {
+                    // A window may have crossed to another screen; the
+                    // bars must trade its app button without waiting.
+                    self.later(Tick::Windows, 120);
+                }
+            }
             Msg::Windows(wins::Change::Taskbar) => {
                 if !self.run.trial {
                     taskbar::cover();
@@ -986,7 +1037,11 @@ impl App {
                 self.dirty |= topic::APPS | topic::STATS;
             }
             Msg::Recent(v) => {
-                st.recent = v;
+                // A look that was already on its way when the master
+                // switch went off brings nothing back.
+                if st.cfg.search.recent {
+                    st.recent = v;
+                }
                 self.dirty |= topic::SEARCH;
             }
             Msg::Files(q, v) => {
@@ -1038,17 +1093,21 @@ impl App {
                 self.quit();
             }
             Msg::Updated(Err(e)) => {
-                // The old version keeps running. One clear message, and the
-                // next look is an hour later, not a retry loop.
-                if self.panel() != Some(&What::Update) {
+                // The old version keeps running. One clear message, unless
+                // the failure is already on screen in the update panel or
+                // in Settings > About, where "Install update" tries again.
+                // The next look is an hour later, not a retry loop.
+                if !matches!(self.panel(), Some(What::Update | What::Settings(Page::About))) {
                     self.say(tr("Update did not work"), &format!("{e}. {}", tr("This version keeps running; Ledge will look again later.")));
                 }
                 self.st.update.stage = Stage::Failed(e);
                 self.dirty |= topic::UPDATE;
-                self.later(Tick::Update, 60 * 60_000);
+                if self.st.cfg.general.update_mode != ledge_core::config::UpdateMode::Off {
+                    self.later(Tick::Update, 60 * 60_000);
+                }
             }
             Msg::Agents(now) => {
-                if now != st.agents {
+                if st.agents.as_ref() != Some(&now) {
                     self.agents(now);
                 }
             }
@@ -1076,20 +1135,80 @@ impl App {
             Msg::Voice(e) => self.voice_event(e),
             Msg::Transcript(out) => self.transcript(out),
             Msg::RouterFound(found) => {
-                self.st.router.busy = false;
                 self.st.router.checked = true;
                 self.st.router.found = found;
+                if self.st.router.on {
+                    // Missing, blocked, consent first, or straight to
+                    // starting when consent was given earlier this session.
+                    let phase = ledge_core::router::phase_after_check(self.router_found_state(), self.st.router.consented);
+                    self.st.router.phase = phase;
+                    self.st.router.busy = false;
+                    if phase == ledge_core::router::Phase::Starting {
+                        self.router_start_now();
+                    }
+                } else {
+                    self.st.router.busy = false;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::RouterStarted(out) => {
+                self.st.router.busy = false;
+                match out {
+                    Ok(started) if !self.st.router.on => {
+                        // Turned off while it was starting: stop the copy
+                        // Ledge just started, leave the user's own alone.
+                        ledge_platform::router::stop_ours(started.pid);
+                    }
+                    Ok(started) => {
+                        self.st.router.server_pid = started.pid;
+                        self.st.router.server_running = true;
+                        match started.models {
+                            Ok(models) => {
+                                self.st.router.chosen = models.first().cloned();
+                                self.st.router.opencode_preview = match &self.st.router.chosen {
+                                    Some(m) => crate::install::router_opencode_preview(m),
+                                    None => Ok(String::new()),
+                                };
+                                self.st.router.models = models;
+                                self.st.router.error.clear();
+                                self.st.router.phase = ledge_core::router::phase_after_start(true);
+                            }
+                            Err(e) => {
+                                self.st.router.error = e;
+                                self.st.router.phase = ledge_core::router::phase_after_start(false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if self.st.router.on {
+                            self.st.router.server_pid = None;
+                            self.st.router.server_running = false;
+                            self.st.router.error = e;
+                            self.st.router.phase = ledge_core::router::phase_after_start(false);
+                        }
+                    }
+                }
                 self.dirty |= topic::VIEW;
             }
             Msg::RouterModels(out) => {
                 self.st.router.busy = false;
-                match out {
-                    Ok(models) => {
-                        self.st.router.chosen = models.first().cloned();
-                        self.st.router.models = models;
-                        self.st.router.error.clear();
+                if self.st.router.on {
+                    match out {
+                        Ok(models) => {
+                            self.st.router.chosen = models.first().cloned();
+                            self.st.router.opencode_preview = match &self.st.router.chosen {
+                                Some(m) => crate::install::router_opencode_preview(m),
+                                None => Ok(String::new()),
+                            };
+                            self.st.router.models = models;
+                            self.st.router.error.clear();
+                            self.st.router.phase = ledge_core::router::phase_after_start(true);
+                        }
+                        Err(e) => {
+                            self.st.router.error = e;
+                            self.st.router.phase = ledge_core::router::phase_after_start(false);
+                        }
                     }
-                    Err(e) => self.st.router.error = e,
                 }
                 self.dirty |= topic::VIEW;
             }
@@ -1111,7 +1230,7 @@ impl App {
             Theme::Light => false,
             Theme::Auto => sys.dark,
         };
-        let accent = Color::parse(&cfg.look.accent).unwrap_or(self.st.accent);
+        let accent = ledge_core::config::resolve_accent(&cfg.look.accent, sys.accent, self.st.accent);
         self.motion = Motion {
             style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
             speed: match cfg.look.speed {
@@ -1156,7 +1275,7 @@ impl App {
     fn build(&mut self) -> Result<()> {
         self.screens.clear();
         for m in self.monitors() {
-            self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
+            self.screens.push(Overlay::new(&self.gfx, &self.st, &m, self.run.trial)?);
         }
         for s in &self.screens {
             crate::drop::accept(s.input);
@@ -1300,7 +1419,19 @@ impl App {
             });
             owner.insert(w.hwnd, id);
         }
-        let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
+        // Each window's app, and for a browser its profile group: the
+        // known profile folder, or an empty folder when the profile
+        // cannot be known honestly. Only used when icons split per profile.
+        let pairs: Vec<(isize, String, Option<ledge_core::profiles::Group>)> = list
+            .iter()
+            .map(|w| {
+                let group = match &w.profile {
+                    Some(p) => Some(ledge_core::profiles::Group { browser: p.browser.clone(), dir: p.dir.clone() }),
+                    None => ledge_core::profiles::profile_browser(&w.exe).map(|b| ledge_core::profiles::Group { browser: b.into(), dir: String::new() }),
+                };
+                (w.hwnd, owner[&w.hwnd].clone(), group)
+            })
+            .collect();
         let pins = st.pins().to_vec();
         if st.cfg.bar.pins.is_none() && self.pins_were != pins {
             // The taskbar's pins arrive after the first look at the windows, and again with better ids. An arrangement
@@ -1308,7 +1439,8 @@ impl App {
             ledge_core::tasks::pins_first(&mut st.order, &pins);
             self.pins_were.clone_from(&pins);
         }
-        let tasks = ledge_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
+        let per_profile = st.cfg.windows.browser_icons == BrowserIcons::PerProfile;
+        let tasks = ledge_core::tasks::arrange_grouped(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps, per_profile);
         for id in owner.values() {
             if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
                 st.names.insert(id.clone(), util::file_stem(id));
@@ -1319,6 +1451,30 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        // A remembered preview order lives only while its windows do.
+        st.preview_order.retain(|_, order| {
+            order.retain(|h| owner.contains_key(h));
+            !order.is_empty()
+        });
+        if st.preview_drag.as_ref().is_some_and(|d| !owner.contains_key(&d.hwnd)) {
+            st.preview_drag = None;
+        }
+        // Recently closed apps, memory only: an app whose last window
+        // just closed, while the master switch is on. One that is open
+        // again leaves the list.
+        if st.cfg.search.recent {
+            let pairs = |m: &HashMap<isize, String>| {
+                let mut v: Vec<(isize, String)> = m.iter().map(|(h, a)| (*h, a.clone())).collect();
+                v.sort_unstable();
+                v
+            };
+            let (before, after) = (pairs(&st.owner), pairs(&owner));
+            for app in ledge_core::recents::newly_closed(&before, &after) {
+                ledge_core::recents::note_closed(&mut st.closed_apps, &app, st.now);
+            }
+            let open: Vec<String> = after.into_iter().map(|(_, a)| a).collect();
+            ledge_core::recents::forget_open(&mut st.closed_apps, &open);
+        }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.activated();
         if let Some(p) = &self.passing {
@@ -1357,8 +1513,8 @@ impl App {
             } else {
                 self.take_over();
             }
-            for s in &self.screens {
-                s.vanish(game);
+            for s in &mut self.screens {
+                s.vanish(&self.st, game);
             }
             self.dirty |= topic::CLOCK;
         }
@@ -1390,7 +1546,7 @@ impl App {
             }
             let s = &self.screens[n];
             let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
-            let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
+            let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(&self.st, c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
             // The card of a screenshot is the pill still, and the rest of the bar stays away.
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
@@ -1500,6 +1656,7 @@ impl App {
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
+            What::Calendar => Island::Clock,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
         };
@@ -1508,7 +1665,22 @@ impl App {
             s.island(island).or_else(|| s.island(Island::Pill))
         });
         let fresh = self.panel() != Some(&what);
+        // A settings page opened, or another one chosen: remember
+        // the settings as they stand, for that page's Undo. Reopening
+        // the same page after the surfaces restarted keeps the first
+        // snapshot, so Undo still reaches before the change that
+        // restarted them.
+        match &what {
+            What::Settings(page) => {
+                if !self.st.settings_open || self.st.settings_snapshot.as_ref().is_none_or(|(p, _)| p != page) {
+                    self.st.settings_snapshot = Some((*page, self.st.cfg.clone()));
+                }
+                self.st.settings_open = true;
+            }
+            _ => self.st.settings_open = false,
+        }
         let was = std::mem::take(&mut self.soft);
+        self.preview_grace_until = None;
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
         self.shown.tip = None;
@@ -1539,11 +1711,12 @@ impl App {
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
+        self.preview_grace_until = None;
         self.dirty |= topic::VIEW;
     }
     /// Have ready what a panel is going to show.
-    fn prepare(&mut self, w: &What) {
-        let watch = matches!(w, What::Quick(Quick::Sound));
+    pub(crate) fn prepare(&mut self, w: &What) {
+        let watch = matches!(w, What::Quick(Quick::Main | Quick::Sound));
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
@@ -1605,15 +1778,17 @@ impl App {
                 self.st.drafts.insert(Field::AgentKey, TextBox::default());
                 self.st.agent_key_saved = os::creds::has_key();
                 self.st.autostart = crate::install::autostart();
-                self.st.claude_ready = crate::install::claude_ready();
-                self.st.opencode_ready = crate::install::hook_connected(ledge_core::hooks::Tool::OpenCode);
-                self.st.antigravity_ready = crate::install::hook_connected(ledge_core::hooks::Tool::Antigravity);
+                crate::install::refresh_detect(&mut self.st);
             }
             _ => {}
         }
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.st.settings_open = false;
+        self.st.tray_pin_mode = false;
+        self.st.preview_drag = None;
+        self.preview_grace_until = None;
         self.clear_tray_menu();
         self.close_menu();
         self.shown.tip = None;
@@ -1825,23 +2000,28 @@ impl App {
             }
         }
     }
-    /// Agents have moved on. What matters most is told, unless the user is looking at T3 Code anyway.
-    fn agents(&mut self, now: Option<Vec<Agent>>) {
-        let was = std::mem::replace(&mut self.st.agents, now);
-        self.dirty |= topic::APPS | topic::PILL;
+    /// Agents have moved on. What matters most is told, unless the user is
+    /// already looking at it, has do-not-disturb on, or every screen is
+    /// covered by a full-screen app. Which phases toast is the Agents
+    /// page's alert toggles for a connected tool (done only in the
+    /// pill, until switched on there); T3 Code keeps its setting.
+    fn agents(&mut self, now: Vec<Agent>) {
+        let was = self.st.agents.replace(now);
+        self.dirty |= topic::APPS | topic::PILL | topic::AGENT;
         let (Some(was), Some(now)) = (was, &self.st.agents) else { return };
         let mut news = ledge_core::agents::news(&was, now);
-        news.retain(|a| a.phase.wanted(self.st.cfg.alerts.agents));
-        let Some(a) = news.into_iter().max_by_key(|a| (a.phase.waits(), a.phase == Phase::Failed)).cloned() else { return };
+        news.retain(|a| ledge_core::agents::toast_wanted(&self.st.cfg.alerts, a));
+        let Some(a) = news.into_iter().min_by_key(|a| a.phase.priority()).cloned() else { return };
         let app = self.st.t3().map_or(String::new(), |a| a.id.clone());
-        let looking = !app.is_empty() && self.st.owner.get(&self.st.active) == Some(&app);
-        if looking || self.quiet() {
+        let looking = (a.window != 0 && self.st.active == a.window as isize) || (a.source == "t3" && !app.is_empty() && self.st.owner.get(&self.st.active) == Some(&app));
+        let covered = !self.screens.is_empty() && self.covered.len() >= self.screens.len();
+        if looking || self.quiet() || covered || self.game {
             return;
         }
         let body = [crate::views::bar::doing(a.phase), a.project.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
         self.say(&a.title, &body);
         if let Some(t) = &mut self.st.toast {
-            (t.note.app, t.note.aumid, t.to) = ("T3 Code".into(), app, To::Thread(a.id));
+            (t.note.app, t.note.aumid, t.to) = (a.source_name().into(), if a.source == "t3" { app } else { String::new() }, To::Thread(a.id));
         }
     }
     // New versions.
@@ -1883,31 +2063,50 @@ impl App {
             t.until += Duration::from_secs(6);
         }
     }
+    /// The user asked: the "Check for updates" button, the update panel
+    /// opening with nothing known, or auto-detect switched back on. It works
+    /// in every mode, Off included: Off only stops looking by itself.
     pub fn look_for_update(&mut self) {
-        if !self.st.update.busy() {
-            self.st.update.stage = Stage::Looking;
-            self.dirty |= topic::UPDATE;
-            crate::update::look(&self.link);
-        }
+        self.check_for_update(true);
     }
-    fn newest(&mut self, a: Answer) {
-        let u = &mut self.st.update;
-        if u.busy() {
+    /// One check at a time, and none while an install is running. Asking
+    /// while the clock's check is in flight joins that one instead of
+    /// sending a second request.
+    fn check_for_update(&mut self, asked: bool) {
+        if self.st.update.busy() {
             return;
         }
-        let asked = u.stage == Stage::Looking;
-        u.stage = Stage::Rest;
-        match a {
-            Answer::Newest(r) => (u.release, u.looked) = (Some(r), Some(util::local_now())),
-            Answer::Nothing => u.looked = Some(util::local_now()),
-            Answer::Silence => {
-                if asked {
-                    u.stage = Stage::Failed(tr("GitHub does not answer").into());
-                }
-                self.later(Tick::Update, 30 * 60_000);
-            }
+        if self.st.update.check.begin(asked) {
+            crate::update::look(&self.link);
         }
         self.dirty |= topic::UPDATE;
+    }
+    fn newest(&mut self, a: Answer) {
+        // Every finished check is recorded with its time, failed ones too,
+        // so Settings never shows an old "up to date" after a failure. A
+        // version found earlier stays on offer through a failed check.
+        let (outcome, release) = match a {
+            Answer::Newest(r) => (if r.version > Version::own() { Check::Found(r.version) } else { Check::UpToDate }, Some(r)),
+            Answer::Nothing => (Check::Failed(tr("No usable update was found").into()), None),
+            Answer::Silence => (Check::Failed(tr("GitHub does not answer").into()), None),
+        };
+        let failed = matches!(outcome, Check::Failed(_));
+        let Some(asked) = self.st.update.check.finish(outcome, util::local_now()) else { return };
+        if let Some(r) = release {
+            // An install failure belonged to the version it tried; a
+            // different version on offer starts clean.
+            if !self.st.update.busy() && self.st.update.release.as_ref().map(|old| old.version) != Some(r.version) {
+                self.st.update.stage = Stage::Rest;
+            }
+            self.st.update.release = Some(r);
+        }
+        self.dirty |= topic::UPDATE;
+        if failed && self.st.cfg.general.update_mode != ledge_core::config::UpdateMode::Off {
+            self.later(Tick::Update, 30 * 60_000);
+        }
+        if self.st.update.busy() {
+            return;
+        }
         // Automatic mode installs by itself, but only while nothing is
         // happening: no full-screen app, no agent task, no approval waiting,
         // no drag, no panel open. Otherwise it waits for the next look.
@@ -1927,7 +2126,9 @@ impl App {
         }
         // Told once for each version, and not while somebody wants quiet. A later look tells it then.
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
-        let looking = asked || matches!(self.panel(), Some(What::Update));
+        // Already looking at it, in the update panel or in Settings > About
+        // where the Install button appears: no pill announcement on top.
+        let looking = asked || matches!(self.panel(), Some(What::Update | What::Settings(Page::About)));
         if (looking || !self.quiet() && !self.game) && self.memory.tell(v) {
             let _ = store::save(&crate::update::memory_file(), &self.memory);
             if looking {
@@ -2006,7 +2207,24 @@ impl App {
             self.later(Tick::Calendars, 0);
         }
         if was.alerts.agents != now.alerts.agents {
+            self.agents_at = None;
             self.after(Tick::Agents, 0);
+        }
+        if was.search.recent != now.search.recent {
+            // The master switch: off clears the recent files and the
+            // closed apps and hides the agent projects (the view
+            // follows the switch), and nothing new is collected while
+            // it is off. Pinned files stay in the settings, hidden.
+            // On collects and shows again, from empty.
+            let master = ledge_core::recents::set_master(now.search.recent, &self.st.recent, &self.st.closed_apps);
+            if master.clear_shortcuts {
+                os::apps::clear_recent(&now.search.pinned_files);
+            }
+            self.st.recent = master.files;
+            self.st.closed_apps = master.closed;
+            if master.collect && self.panel() == Some(&What::Start) {
+                jobs::recent(&self.link);
+            }
         }
         if was.ai != now.ai {
             self.after(Tick::Limits, 0);
@@ -2014,20 +2232,37 @@ impl App {
         if was.agent != now.agent {
             self.sync_mic();
         }
+        // A voice-engine picker fills the command field under it: show the
+        // new command at once, or the old draft would overwrite the pick
+        // when the field is next left.
+        if was.agent.stt_cmd != now.agent.stt_cmd {
+            self.st.drafts.insert(Field::AgentStt, TextBox::new(&now.agent.stt_cmd));
+        }
+        if was.agent.tts_cmd != now.agent.tts_cmd {
+            self.st.drafts.insert(Field::AgentTts, TextBox::new(&now.agent.tts_cmd));
+        }
         if now.general.update_mode != ledge_core::config::UpdateMode::Off && was.general.update_mode == ledge_core::config::UpdateMode::Off {
+            // Auto-detect back on, by the switch or the picker: check now,
+            // and restart the clock's rhythm, which stopped while it was off.
             self.look_for_update();
+            self.after(Tick::Update, LOOK);
+        }
+        if now.general.update_mode == ledge_core::config::UpdateMode::Off && was.general.update_mode != ledge_core::config::UpdateMode::Off {
+            self.cancel(Tick::Update);
         }
         if was.feeds.github != now.feeds.github {
             self.st.github.clear();
             self.later(Tick::Github, 0);
         }
-        if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps {
+        if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps || was.windows != now.windows {
+            // Regroup the bar at once, so the browser-icons choice is
+            // visible while the settings are still open.
             self.windows();
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
         }
-        if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify {
+        if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
         }
         self.dirty = topic::ALL;
