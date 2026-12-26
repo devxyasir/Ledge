@@ -1,7 +1,7 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
-use crate::state::{Field, State, What};
-use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
+use crate::state::{Act, Field, State, What};
+use crate::ui::{draw_sprite, g, Ctx, Drawn, Out, Role, Spot, Sprite, Ui};
 use crate::views;
 use ledge_compose::glass::{fade, go, scale, zoom};
 use ledge_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
@@ -9,6 +9,8 @@ use ledge_compose::play;
 use ledge_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use ledge_core::color::Color;
 use ledge_core::config::Edge;
+use ledge_core::i18n::tr;
+use ledge_core::scrollbar::{self, Part as BarPart};
 use ledge_core::{rect, Rect};
 use ledge_motion::{Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
@@ -42,6 +44,20 @@ pub fn px(r: Rect, k: f32) -> Rect {
 pub enum Place {
     Chrome(usize),
     Body(usize),
+    /// A scrollbar arrow button: 0 up, 1 down. The thumb and the track
+    /// are pressed directly, not places, so they stay out of the tab order.
+    Scroll(usize),
+}
+
+/// What a press on the scrollbar is on. `Thumb` carries how far down the
+/// thumb it was grabbed, so the thumb does not jump to the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BarHit {
+    Up,
+    Down,
+    Thumb(f32),
+    /// The empty track: a page in this direction, -1 or 1.
+    Track(i8),
 }
 
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
@@ -53,7 +69,13 @@ struct Body {
     ring: Option<Frame>,
     focus: Option<Frame>,
     caret: Option<Caret>,
-    thumb: SpriteVisual,
+    /// The scrollbar rail with its arrows, and the thumb that rides it.
+    /// Both stand over the scrolled part and do not scroll with it.
+    bar: Layer,
+    thumb: Layer,
+    arrows: [Spot; 2],
+    /// The part of the bar under the pointer, lit up.
+    hot: Option<BarPart>,
     area: Rect,
     total: f32,
     scroll: f32,
@@ -73,12 +95,87 @@ impl Body {
         clip.Children()?.InsertAtTop(&scroller)?;
         let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
         scroller.Children()?.InsertAtTop(&hover.visual)?;
-        let thumb = c.CreateSpriteVisual()?;
-        thumb.SetBrush(&c.CreateColorBrushWithColor(ledge_compose::glass::ui_color(cx.st.pal.faint))?)?;
-        thumb.SetOpacity(0.0)?;
-        clip.Children()?.InsertAtTop(&thumb)?;
+        let (bar, thumb) = (cx.gfx.layer()?, cx.gfx.layer()?);
+        for l in [&bar, &thumb] {
+            l.visual.SetOpacity(0.0)?;
+            clip.Children()?.InsertAtTop(&l.visual)?;
+        }
+        bar.visual.SetOffset(Vector3 { X: ((area.w - scrollbar::WIDTH) * k).round(), Y: 0.0, Z: 0.0 })?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        // The arrows are places of their own, with names for the tooltip,
+        // the keyboard and screen readers; the rail lights up instead of
+        // the usual hover glow, which would sit under it.
+        let arrow = |y: f32, label: &'static str, dir: i8| Spot {
+            r: rect(area.right() - scrollbar::WIDTH, y, scrollbar::WIDTH, scrollbar::ARROW),
+            act: Act::ScrollStep(dir),
+            alt: Act::None,
+            label: label.into(),
+            detail: String::new(),
+            role: Role::Button,
+            glow: None,
+            value: 0.0,
+            tip: Some(label.into()),
+            drag: None,
+            take: None,
+            pic: None,
+        };
+        let arrows = [arrow(area.y, tr("Scroll up"), -1), arrow(area.bottom() - scrollbar::ARROW, tr("Scroll down"), 1)];
+        let b = Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, bar, thumb, arrows, hot: None, area, total, scroll: 0.0, out: Out::default() };
+        b.paint_bar(cx)?;
+        b.paint_thumb(cx)?;
+        b.mark(k, None)?;
+        Ok(b)
+    }
+    /// The rail, the track and the two arrows, exactly where the shared
+    /// fixture puts them, so what is painted is what a press hits.
+    fn paint_bar(&self, cx: &Cx) -> Result<()> {
+        let (pal, hot, h) = (cx.st.pal, self.hot, self.area.h);
+        let f = scrollbar::fixture(self.scroll, self.total, h);
+        let (rail, track) =
+            f.map_or((rect(2.0, 0.0, scrollbar::WIDTH - 4.0, h), rect(scrollbar::WIDTH / 2.0 - 1.5, scrollbar::ARROW, 3.0, (h - 2.0 * scrollbar::ARROW).max(0.0))), |f| (f.rail, f.track));
+        let arrows = f.map_or([rect(0.0, 0.0, scrollbar::WIDTH, scrollbar::ARROW), rect(0.0, h - scrollbar::ARROW, scrollbar::WIDTH, scrollbar::ARROW)], |f| [f.up, f.down]);
+        self.bar.paint(scrollbar::WIDTH, h, cx.scale, |p| {
+            p.fill(rail, 5.0, pal.card);
+            p.fill(track, 1.5, pal.track);
+            for (part, glyph, r) in [(BarPart::Up, g::UP, arrows[0]), (BarPart::Down, g::DOWN, arrows[1])] {
+                if hot == Some(part) {
+                    p.fill(r.inset(1.0, 1.0), 4.0, pal.track);
+                }
+                p.icon(glyph, r, 9.0, if hot == Some(part) { pal.text } else { pal.dim });
+            }
+        })
+    }
+    fn paint_thumb(&self, cx: &Cx) -> Result<()> {
+        let pal = cx.st.pal;
+        // The thumb layer rides at the thumb's top, so inside it the
+        // painted thumb is the fixture's, half a unit down.
+        let t = scrollbar::fixture(self.scroll, self.total, self.area.h).map_or(rect(3.0, 0.5, scrollbar::WIDTH - 6.0, scrollbar::MIN_THUMB - 1.0), |f| rect(f.thumb.x, 0.5, f.thumb.w, f.thumb.h));
+        let col = if self.hot == Some(BarPart::Thumb) { pal.text } else { pal.dim };
+        self.thumb.paint(scrollbar::WIDTH, t.h + 1.0, cx.scale, |p| {
+            p.fill(t, 4.0, col);
+        })
+    }
+    /// Light up the part of the bar under the pointer, if it changed.
+    fn set_hot(&mut self, cx: &Cx, part: Option<BarPart>) -> Result<()> {
+        if self.hot == part {
+            return Ok(());
+        }
+        self.hot = part;
+        self.paint_bar(cx)?;
+        self.paint_thumb(cx)
+    }
+    fn shows_bar(&self) -> bool {
+        scrollbar::thumb(self.scroll, self.total, self.area.h).is_some()
+    }
+    /// What a point of the page is on, if it is on the scrollbar.
+    fn bar_at(&self, x: f32, y: f32) -> Option<BarHit> {
+        let part = scrollbar::part_at(x - (self.area.right() - scrollbar::WIDTH), y - self.area.y, self.scroll, self.total, self.area.h)?;
+        Some(match part.action() {
+            scrollbar::Action::Step(dir) if dir < 0 => BarHit::Up,
+            scrollbar::Action::Step(_) => BarHit::Down,
+            scrollbar::Action::Page(dir) => BarHit::Track(dir),
+            scrollbar::Action::Drag => BarHit::Thumb(y - self.area.y - scrollbar::thumb(self.scroll, self.total, self.area.h).map_or(0.0, |t| t.0)),
+        })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
@@ -170,12 +267,21 @@ impl Body {
     fn limit(&self) -> f32 {
         (self.total - self.area.h).max(0.0)
     }
-    /// Put the mark on the right edge where the scrolling has got to.
+    /// Put the thumb where the scrolling has got to. The bar stands on
+    /// the right edge whenever the content overflows, and is gone when
+    /// it all fits.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
-        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
-        let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
-        self.thumb.SetSize(Vector2 { X: (3.0 * k).round(), Y: h * k })?;
-        glide(&self.thumb, ((self.area.w - 4.0) * k).round(), y * k, spring)
+        match scrollbar::thumb(self.scroll, self.total, self.area.h) {
+            Some((y, _)) => {
+                self.bar.visual.SetOpacity(1.0)?;
+                self.thumb.visual.SetOpacity(1.0)?;
+                glide(&self.thumb.visual, ((self.area.w - scrollbar::WIDTH) * k).round(), (y * k).round(), spring)
+            }
+            None => {
+                self.bar.visual.SetOpacity(0.0)?;
+                self.thumb.visual.SetOpacity(0.0)
+            }
+        }
     }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
@@ -185,14 +291,8 @@ impl Body {
         self.scroll = to;
         self.paint(cx, w, false)?;
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
-        // Show for a moment where we are.
-        self.mark(cx.scale, spring)?;
-        let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
-        for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
-            a.InsertKeyFrame(t, v)?;
-        }
-        a.SetDuration(ledge_compose::glass::span(Duration::from_millis(900)))?;
-        self.thumb.StartAnimation(h!("Opacity"), &a)
+        // The thumb rides with the content, on the same spring.
+        self.mark(cx.scale, spring)
     }
 }
 
@@ -571,6 +671,8 @@ impl Page {
         let frame = match p {
             Place::Chrome(_) => self.hover.as_ref(),
             Place::Body(_) => self.body.as_ref().map(|b| &b.hover),
+            // The rail lights up itself; there is no frame to squeeze.
+            Place::Scroll(_) => None,
         };
         if let Some(f) = frame {
             let (by, on) = if at.is_some() { (2.0 * k, cx.motion.feedback()) } else { (0.0, cx.motion.bounce()) };
@@ -603,6 +705,15 @@ impl Page {
     /// What is at a point of the page. Later spots lie on top of earlier ones.
     pub fn hit(&self, x: f32, y: f32) -> Option<Place> {
         if let Some(b) = self.body.as_ref().filter(|b| b.area.contains(x, y)) {
+            // The scrollbar stands over the content: what is under it is
+            // not pointed at. Only its arrows are places.
+            if let Some(hit) = b.bar_at(x, y) {
+                return match hit {
+                    BarHit::Up => Some(Place::Scroll(0)),
+                    BarHit::Down => Some(Place::Scroll(1)),
+                    BarHit::Thumb(_) | BarHit::Track(_) => None,
+                };
+            }
             let (bx, by) = (x - b.area.x, y - b.area.y + b.scroll);
             return b.out.spots.iter().rposition(|s| s.r.contains(bx, by)).map(Place::Body);
         }
@@ -612,6 +723,7 @@ impl Page {
         match p {
             Place::Chrome(i) => self.out.spots.get(i),
             Place::Body(i) => self.body.as_ref()?.out.spots.get(i),
+            Place::Scroll(i) => self.body.as_ref()?.arrows.get(i),
         }
     }
     /// Where a spot is on the page, scrolling included.
@@ -626,12 +738,14 @@ impl Page {
     pub fn in_view(&self, r: Rect) -> bool {
         self.body.as_ref().is_none_or(|b| r.bottom() > b.area.y + 2.0 && r.y < b.area.bottom() - 2.0)
     }
-    /// All places in reading order: what is above the scrolled part, the part itself, the rest.
+    /// All places in reading order: what is above the scrolled part, the
+    /// part itself, its scrollbar arrows when they show, then the rest.
     pub fn order(&self) -> Vec<Place> {
         let chrome = (0..self.out.spots.len()).map(Place::Chrome);
         let Some(b) = &self.body else { return chrome.collect() };
         let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
-        top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
+        let arrows = if b.shows_bar() { vec![Place::Scroll(0), Place::Scroll(1)] } else { vec![] };
+        top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(arrows).chain(bottom).collect()
     }
     /// The place of a field's text on the page and the size of its letters.
     pub fn edit(&self, f: Field) -> Option<(Rect, f32)> {
@@ -661,7 +775,7 @@ impl Page {
         };
         let mut done = [false; 2];
         match glow {
-            Some((Place::Chrome(_), r, q)) => {
+            Some((Place::Chrome(_) | Place::Scroll(_), r, q)) => {
                 if self.hover.is_none() {
                     let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
                     self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
@@ -702,7 +816,7 @@ impl Page {
         let k = cx.scale;
         let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), cx.st.pal.text);
         match p {
-            Place::Chrome(_) => {
+            Place::Chrome(_) | Place::Scroll(_) => {
                 if self.focus.is_none() {
                     let f = make(self.size.w, self.size.h)?;
                     self.root.Children()?.InsertAtTop(&f.visual)?;
@@ -735,6 +849,48 @@ impl Page {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
         match self.body.as_mut().filter(|b| b.limit() > 0.0) {
             Some(b) => b.go(cx, w, b.scroll + by, spring).map(|_| true),
+            None => Ok(false),
+        }
+    }
+    /// One arrow-button step in this direction, -1 or 1.
+    pub fn scroll_step(&mut self, cx: &Cx, w: &What, dir: i8) -> Result<bool> {
+        self.scroll(cx, w, dir as f32 * scrollbar::STEP)
+    }
+    /// A page in this direction: a press on the track, PageUp/PageDown.
+    pub fn scroll_page(&mut self, cx: &Cx, w: &What, dir: i8) -> Result<bool> {
+        let by = self.body.as_ref().map_or(0.0, |b| dir as f32 * scrollbar::page(b.area.h));
+        self.scroll(cx, w, by)
+    }
+    /// All the way to the top or the bottom: Home and End.
+    pub fn scroll_edge(&mut self, cx: &Cx, w: &What, down: bool) -> Result<bool> {
+        let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
+        match self.body.as_mut().filter(|b| b.limit() > 0.0) {
+            Some(b) => {
+                let to = if down { b.limit() } else { 0.0 };
+                b.go(cx, w, to, spring).map(|_| true)
+            }
+            None => Ok(false),
+        }
+    }
+    /// What a point of the page is on, if it is on the scrollbar.
+    pub fn bar_at(&self, x: f32, y: f32) -> Option<BarHit> {
+        self.body.as_ref()?.bar_at(x, y)
+    }
+    /// The pointer is here on the page, or nowhere: light the part of
+    /// the scrollbar under it.
+    pub fn bar_hot(&mut self, cx: &Cx, at: Option<(f32, f32)>) -> Result<()> {
+        let Some(b) = &mut self.body else { return Ok(()) };
+        let part = at.and_then(|(x, y)| scrollbar::part_at(x - (b.area.right() - scrollbar::WIDTH), y - b.area.y, b.scroll, b.total, b.area.h));
+        b.set_hot(cx, part)
+    }
+    /// Drag the thumb so its top stands at `y` on the page. The content
+    /// follows at once, with no spring between finger and thumb.
+    pub fn drag_thumb(&mut self, cx: &Cx, w: &What, y: f32) -> Result<bool> {
+        match self.body.as_mut().filter(|b| b.limit() > 0.0) {
+            Some(b) => {
+                let to = scrollbar::scroll_for_thumb(y - b.area.y, b.total, b.area.h);
+                b.go(cx, w, to, None).map(|_| true)
+            }
             None => Ok(false),
         }
     }

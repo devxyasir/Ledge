@@ -83,9 +83,12 @@ fn surface_no(s: Slot) -> usize {
     }
 }
 fn encode(s: Slot, p: Place) -> usize {
+    // Scrollbar arrows ride in the scrolled part's numbers, far above
+    // any real place in it.
     let (body, n) = match p {
         Place::Chrome(n) => (0, n),
         Place::Body(n) => (1, n),
+        Place::Scroll(n) => (1, 0x30000 + n),
     };
     surface_no(s) << 20 | body << 19 | (n & 0x3ffff)
 }
@@ -97,7 +100,14 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
         n => Slot::Bar(*Island::ALL.get(n.checked_sub(4)?)?),
     };
     let n = id & 0x3ffff;
-    Some((slot, if id >> 19 & 1 == 1 { Place::Body(n) } else { Place::Chrome(n) }))
+    let place = if id >> 19 & 1 == 0 {
+        Place::Chrome(n)
+    } else if n >= 0x30000 {
+        Place::Scroll(n - 0x30000)
+    } else {
+        Place::Body(n)
+    };
+    Some((slot, place))
 }
 
 /// Copy what is shown now.
@@ -106,13 +116,22 @@ pub fn publish(a: &App) {
         let mut out = Snap::default();
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(s.bar.iter().map(|b| Slot::Bar(b.0)));
         for slot in slots {
-            let Some(f) = s.surface(slot).filter(|_| !matches!(slot, Slot::Bar(i) if !s.side.shows(i))) else { continue };
+            // An island the bar has taken away is not published, except the
+            // show-desktop corner riding on the status island: the line stays
+            // painted and clickable while the bar hides, so a screen reader
+            // keeps its name too, and only that one place is published.
+            let corner_only = matches!(slot, Slot::Bar(i) if !s.side.shows(i));
+            let Some(f) = s.surface(slot).filter(|f| !corner_only || f.page.out.spots.iter().any(|p| matches!(p.act, Act::ShowDesktop))) else { continue };
             let group = surface_no(slot) << 20 | GROUP;
             let px = |r: Rect| crate::surface::px(r, s.scale);
-            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false };
+            let area = if corner_only { f.page.out.spots.iter().find(|p| matches!(p.act, Act::ShowDesktop)).map_or(f.rect, |p| p.r.offset(f.rect.x, f.rect.y)) } else { f.rect };
+            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(area), value: 0.0, text: None, secret: false, hidden: false };
             out.nodes.push(node.clone());
             for p in f.page.order() {
                 let (Some(spot), Some(r)) = (f.page.spot(p), f.page.place(p)) else { continue };
+                if corner_only && !matches!(spot.act, Act::ShowDesktop) {
+                    continue;
+                }
                 let field = match spot.act {
                     Act::Field(x) => Some(x),
                     _ => None,
@@ -144,7 +163,10 @@ pub fn publish(a: &App) {
     SNAPS.set(all);
     // The keyboard stays in the field while the arrows move through a list: say what is chosen.
     let chosen = match a.panel() {
-        Some(What::Start) => a.st.results.get(a.st.selected).map(|h| format!("{}, {}", h.title, h.kind)),
+        Some(What::Start) => a.st.results.get(a.st.selected).map(|h| match &h.profile {
+            Some(p) => format!("{}, {}, {} {}", h.title, h.kind, p.name, ledge_core::i18n::tr("profile")),
+            None => format!("{}, {}", h.title, h.kind),
+        }),
         Some(What::Clips) => a.st.clips.get(a.st.selected).and_then(|id| a.st.stash.get(*id)).map(crate::views::clips::title),
         Some(What::Switcher) => a.st.switch.get(a.st.selected).and_then(|h| a.st.wins.iter().find(|w| w.hwnd == *h)).map(|w| w.title.clone()),
         _ => None,
@@ -464,7 +486,7 @@ mod tests {
     fn numbers_lead_back_to_places() {
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(Island::ALL.iter().map(|i| Slot::Bar(*i)));
         for s in slots {
-            for p in [Place::Chrome(0), Place::Chrome(7), Place::Body(0), Place::Body(900)] {
+            for p in [Place::Chrome(0), Place::Chrome(7), Place::Body(0), Place::Body(900), Place::Scroll(0), Place::Scroll(1)] {
                 assert_eq!(decode(encode(s, p)), Some((s, p)));
             }
         }

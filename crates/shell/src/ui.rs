@@ -37,6 +37,7 @@ pub mod g {
     pub const RIGHT: char = '\u{E76C}';
     pub const LEFT: char = '\u{E76B}';
     pub const DOWN: char = '\u{E70D}';
+    pub const UP: char = '\u{E70E}';
     pub const BACK: char = '\u{E72B}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const FILE: char = '\u{E8A5}';
@@ -116,8 +117,8 @@ pub struct Spot {
     pub tip: Option<String>,
     /// Can be dragged along the bar.
     pub drag: Option<String>,
-    /// Something of the stash that can be dragged into other programs.
-    pub take: Option<u64>,
+    /// Something that can be dragged into other programs.
+    pub take: Option<Take>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
 }
@@ -344,11 +345,15 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.out.caret = Some(rect(a.x + caret - shift, a.cy() - size * 0.7, 1.6, size * 1.4));
         }
     }
+    /// How wide `profile_chip` will be, for centring it.
+    pub fn profile_chip_width(&self, profile: &ledge_platform::browsers::WindowProfile) -> f32 {
+        self.p.measure(&profile.name, 10.5, 600).min(110.0) + 34.0
+    }
     /// A browser profile as a small pill: picture and name. Drawn ending at
     /// `r`'s right edge; returns the width it took.
     pub fn profile_chip(&self, r: Rect, profile: &ledge_platform::browsers::WindowProfile) -> f32 {
-        let name_w = self.p.measure(&profile.name, 10.5, 600).min(110.0);
-        let w = name_w + 34.0;
+        let w = self.profile_chip_width(profile);
+        let name_w = w - 34.0;
         let pill = rect(r.right() - w, r.cy() - 9.0, w, 18.0);
         self.p.fill(pill, 9.0, self.c.card);
         let pic = rect(pill.x + 3.0, pill.y + 3.0, 12.0, 12.0);
