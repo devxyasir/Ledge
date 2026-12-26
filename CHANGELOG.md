@@ -3,6 +3,15 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.8.1
+
+### Fixed
+
+- Windows screenshot toolbar is no longer hidden under the bar; Ledge ducks while snipping.
+- Recent file cards use proper theme colours instead of full white.
+- Model provider and voice pickers show full names, wrapped, never cut off.
+- Voice preview uses the selected voice and engine, with health checks, error log and Windows voice fallback.
+
 ## 0.8.0
 
 ### New

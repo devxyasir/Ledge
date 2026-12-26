@@ -137,7 +137,11 @@ fn recents_height(st: &State) -> f32 {
 /// what it does and writes its two lines into what is returned.
 fn card(ui: &mut Ui, r: Rect) -> Rect {
     let r = r.inset(2.0, 2.0);
-    ui.p.fill(r, 13.0, ui.c.card.alpha(0.65));
+    // The palette's card colour already carries its alpha (a whisper
+    // of white on dark glass, soft white on light). Setting alpha
+    // here replaced it with 65% white, which is how these cards came
+    // out full light grey on a dark panel.
+    ui.p.fill(r, 13.0, ui.c.card);
     ui.p.stroke(r, 13.0, 1.0, ui.c.line);
     r
 }
@@ -208,7 +212,7 @@ fn recents(ui: &mut Ui, a: &mut Rect) {
                         ui.p.icon(g::PIN, rect(mark.x, r.y + 6.0, 14.0, 14.0), 11.0, c.accent);
                     }
                     ui.text(&file.name, rect(q.x, q.y + 7.0, q.w, 19.0), 12.5, 600, c.text);
-                    ui.text(folder, rect(q.x, q.y + 27.0, q.w, 16.0), 11.0, 400, c.faint);
+                    ui.text(folder, rect(q.x, q.y + 27.0, q.w, 16.0), 11.0, 400, c.dim);
                 }
             }
         }
@@ -228,7 +232,7 @@ fn recents(ui: &mut Ui, a: &mut Rect) {
                 ui.picture(&IconRef::App(key.into()), q.cut_left(30.0).center(28.0, 28.0));
                 q.cut_left(10.0);
                 ui.text(&name, rect(q.x, q.y + 7.0, q.w, 19.0), 12.5, 600, c.text);
-                ui.text(&when, rect(q.x, q.y + 27.0, q.w, 16.0), 11.0, 400, c.faint);
+                ui.text(&when, rect(q.x, q.y + 27.0, q.w, 16.0), 11.0, 400, c.dim);
             }
         }
     }
@@ -249,7 +253,7 @@ fn recents(ui: &mut Ui, a: &mut Rect) {
                 let b = rect(r.right() - w - 8.0, r.cy() - 14.0, w, 28.0);
                 q.w = (b.x - q.x - 8.0).max(0.0);
                 ui.text(&project.name, rect(q.x, q.y + 7.0, q.w, 19.0), 12.5, 600, c.text);
-                ui.text(&project.cwd, rect(q.x, q.y + 27.0, q.w, 16.0), 11.0, 400, c.faint);
+                ui.text(&project.cwd, rect(q.x, q.y + 27.0, q.w, 16.0), 11.0, 400, c.dim);
                 ui.button(b, Some(g::FOLDER), tr("Open folder"), Kind::Normal, Act::OpenFolder(project.cwd.clone()));
             }
         }

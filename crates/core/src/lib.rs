@@ -12,6 +12,7 @@ pub mod hooks;
 pub mod i18n;
 pub mod ics;
 pub mod layout;
+pub mod overlay;
 pub mod policy;
 pub mod profiles;
 pub mod quickadd;
@@ -31,6 +32,7 @@ pub mod toast;
 pub mod tray_menu;
 pub mod tray_pins;
 pub mod usage;
+pub mod voice;
 
 pub use ledge_shapes::{color, geom, rect, Rect};
 
