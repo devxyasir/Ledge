@@ -81,7 +81,7 @@ pub fn draw(ui: &mut Ui) {
     let foot_h = if st.agent_pending.is_some() { 118.0 } else { 62.0 };
     let mut foot = a.cut_bottom(foot_h);
     if st.chat.is_empty() && st.agent_status.is_empty() {
-        ui.empty(a, g::BOLT, tr("Ask me anything"), tr("Try: open Chrome, start a 10 minute timer, show the desktop"));
+        ui.empty(a, g::BOLT, tr("Ask me anything"), tr("Try: open Chrome, Chrome kholo, desktop dikhao, volume 40"));
     } else {
         ui.out.body = Some((a, chat_height(ui, a.w)));
     }

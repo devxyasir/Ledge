@@ -350,8 +350,10 @@ impl App {
         self.show_focus(None);
         // The line in the corner, before anything it might overlap.
         if button == Button::Left && self.screens[n].corner_at(&self.st, x, y) {
+            // Fire on press, like the Windows corner: waiting for release
+            // loses clicks when the pointer slips off the thin strip.
             self.close_menu();
-            win::capture(Some(h));
+            self.act(Act::ShowDesktop, At { monitor: self.screens[n].m.id, slot: Slot::Pop, from: rect(x, y, 0.0, 0.0), x, y });
             self.grab = Grab::Desktop;
             return;
         }
@@ -481,9 +483,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
-            Grab::Desktop if button == Button::Left && self.screens[n].corner_at(&self.st, x, y) => {
-                self.act(Act::ShowDesktop, At { monitor, slot: Slot::Pop, from: rect(x, y, 0.0, 0.0), x, y });
-            }
+            Grab::Desktop => {}
             _ => {}
         }
         // What was pressed may have taken the bar off this screen.

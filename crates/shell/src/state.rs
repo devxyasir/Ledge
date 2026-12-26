@@ -173,6 +173,7 @@ pub enum Act {
     CloseWindow(isize),
     /// Put every window away to show the desktop, or bring back what was put away.
     ShowDesktop,
+    ClearRecent,
     AgentSend,
     /// The mic button: push-to-talk record, or the listening switch.
     AgentMic,
