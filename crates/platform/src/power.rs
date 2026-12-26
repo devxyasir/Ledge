@@ -109,6 +109,11 @@ pub fn set_plan(id: u128) -> bool {
 pub struct Screen {
     pub monitor: isize,
     pub level: f32,
+    /// The screen shows HDR and `level` is the brightness Windows
+    /// gives ordinary content on it (its SDR white level), not a
+    /// brightness sent over the cable. False for the laptop panel
+    /// and for ordinary screens, whose level is theirs directly.
+    pub hdr: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
@@ -296,8 +301,10 @@ fn hdr(m: isize, set: Option<f32>) -> Option<f32> {
 }
 
 /// The laptop panel is asked as such first; everything else only by way of its own cable, never by way of the panel.
-fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<f32> {
-    (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| external(m, set))
+/// The flag says the level came from the HDR path above, so the slider
+/// can say so; setting goes the same way it was read.
+fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<(f32, bool)> {
+    (own == Some(m)).then(|| panel(set)).flatten().map(|v| (v, false)).or_else(|| hdr(m, set).map(|v| (v, true))).or_else(|| external(m, set).map(|v| (v, false)))
 }
 
 pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
@@ -328,7 +335,7 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
             if look {
                 let all = crate::util::monitors();
                 let mine = own(&all);
-                screens = all.iter().filter_map(|m| level(m.id, mine, None).map(|level| Screen { monitor: m.id, level })).collect();
+                screens = all.iter().filter_map(|m| level(m.id, mine, None).map(|(level, hdr)| Screen { monitor: m.id, level, hdr })).collect();
                 post(screens.clone());
             }
         }

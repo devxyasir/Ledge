@@ -195,9 +195,10 @@ impl Strip {
         Strip { hwnd }
     }
     pub fn set(&self, m: &crate::util::Monitor, top: bool, height: i32) {
-        let (from, to) = if top { (m.y, m.y + height) } else { (m.y + m.h - height, m.y + m.h) };
+        // The selected edge only, exactly the strip the caller reserved.
+        let (l, t, r, b) = ledge_core::layout::strip_rect(m.x, m.y, m.w, m.h, height, !top);
         let edge = if top { ABE_TOP } else { ABE_BOTTOM };
-        let strip = [self.hwnd as i64, edge as i64, m.x as i64, from as i64, (m.x + m.w) as i64, to as i64];
+        let strip = [self.hwnd as i64, edge as i64, l as i64, t as i64, r as i64, b as i64];
         ask(move || send_out(strip));
     }
 }

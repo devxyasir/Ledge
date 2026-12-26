@@ -29,10 +29,23 @@ pub fn get(url: &str) -> Result<String> {
     fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 /// GET from a program on this very computer (9Router's model list). Plain
-/// http is accepted only for loopback, exactly as for model posts.
-pub fn get_loopback(url: &str) -> Result<String> {
-    let out = request(&Request { url, verb: "GET", headers: None, body: &[], limit: LIMIT, loopback_http: true, receive_ms: 10_000 }, &mut |_| {})?;
+/// http is accepted only for loopback, exactly as for model posts. `key`,
+/// when given, goes in the Authorization header and nowhere else; it is
+/// never logged.
+pub fn get_loopback(url: &str, key: Option<&str>) -> Result<String> {
+    let headers = key.filter(|k| !k.is_empty()).map(|k| format!("Authorization: Bearer {k}\r\n"));
+    let out = request(&Request { url, verb: "GET", headers: headers.as_deref(), body: &[], limit: LIMIT, loopback_http: true, receive_ms: 10_000 }, &mut |_| {})?;
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+/// Did a program on this PC answer at all, whatever it said? Any HTTP
+/// status counts: a dashboard redirect or a login page is still a live
+/// server. A refused or timed-out connection does not.
+pub fn loopback_answered(url: &str) -> bool {
+    match get_loopback(url, None) {
+        Ok(_) => true,
+        // `request` reports a non-200 status as 0x8019_0000 | code.
+        Err(e) => (e.code().0 as u32) & 0xffff_0000 == 0x8019_0000,
+    }
 }
 /// The server has answered that there is no such thing.
 pub fn missing(e: &Error) -> bool {

@@ -18,6 +18,9 @@ pub struct Icon {
     pub hwnd: isize,
     pub uid: u32,
     guid: u128,
+    /// The program file behind the icon, when it can be named. This is
+    /// what a pin to the bar is remembered by (see `key`).
+    pub owner: String,
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
     pub hidden: bool,
@@ -29,6 +32,11 @@ impl Icon {
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
+    }
+    /// The stable name a pin to the bar is remembered by: it must mean
+    /// the same icon after the program restarts and its window is new.
+    pub fn key(&self) -> String {
+        ledge_core::tray_pins::key(self.guid, &self.owner, self.uid, &self.tip)
     }
 }
 
@@ -91,7 +99,7 @@ const DELETE: u32 = 2;
 const SETVERSION: u32 = 4;
 
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
-fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> Option<bool> {
+fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, owner: impl Fn(isize) -> String) -> Option<bool> {
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
     let at = list.iter().position(|i| if by_guid { i.guid == r.guid } else { i.hwnd == r.hwnd && i.uid == r.uid });
     match r.what {
@@ -108,7 +116,7 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 return None;
             }
             let i = at.unwrap_or_else(|| {
-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid: if by_guid { r.guid } else { 0 }, tip: String::new(), image: None, hidden: false, callback: 0, version: 0 });
+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid: if by_guid { r.guid } else { 0 }, owner: String::new(), tip: String::new(), image: None, hidden: false, callback: 0, version: 0 });
                 list.len() - 1
             });
             let before = list[i].clone();
@@ -116,6 +124,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             // A program that names its icon by GUID may leave its window out of later requests.
             // Keep the one we know, or the icon is taken for dead and removed.
             if r.hwnd != 0 {
+                if o.hwnd != r.hwnd || o.owner.is_empty() {
+                    o.owner = owner(r.hwnd);
+                }
                 (o.hwnd, o.uid) = (r.hwnd, r.uid);
             }
             if r.flags & NIF_MESSAGE.0 != 0 {
@@ -176,7 +187,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let mut events = vec![];
                 HOST.with_borrow_mut(|host| {
                     let Some(host) = host else { return };
-                    match apply(&mut host.icons, &r, |i| image::from_hicon(HICON(i as _))) {
+                    match apply(
+                        &mut host.icons,
+                        &r,
+                        |i| image::from_hicon(HICON(i as _)),
+                        |h| {
+                            let mut pid = 0;
+                            GetWindowThreadProcessId(hwnd(h), Some(&mut pid));
+                            crate::util::process_path(pid).unwrap_or_default()
+                        },
+                    ) {
                         Some(changed) => {
                             ok = LRESULT(1);
                             if changed {
@@ -346,10 +366,11 @@ mod tests {
     #[test]
     fn life_of_an_icon() {
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, |_| r"C:\Apps\One.exe".into());
         assert_eq!(go(&mut l, wire(MODIFY, 7, 5, "x")), None, "changing an unknown icon fails");
         assert_eq!(go(&mut l, wire(ADD, 7, 5, "Zażółć")), Some(true));
         assert_eq!((l[0].tip.as_str(), l[0].hwnd, l[0].callback), ("Zażółć", -256, 1234));
+        assert_eq!(l[0].key(), r"exe:c:\apps\one.exe#7", "a pin is remembered by program and number, not by window");
         assert_eq!(go(&mut l, wire(MODIFY, 7, 4, "Zażółć")), Some(false), "same tip, nothing to redraw");
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
@@ -367,7 +388,7 @@ mod tests {
             b
         };
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, |_| r"C:\Apps\One.exe".into());
         assert_eq!(go(&mut l, named(ADD, 67296, NIS_HIDDEN.0)), Some(true));
         assert_eq!(go(&mut l, named(MODIFY, 0, 0)), Some(true), "it comes out of hiding");
         assert_eq!((l.len(), l[0].hwnd, l[0].hidden), (1, 67296, false));

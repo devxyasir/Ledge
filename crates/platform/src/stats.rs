@@ -5,6 +5,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
@@ -15,6 +16,9 @@ pub struct Disk {
     pub label: String,
     pub free: u64,
     pub total: u64,
+    /// How busy the disk is, 0-1: the share of time it is not idle,
+    /// as Windows' own counters tell it. 0 until two readings exist.
+    pub busy: f32,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Stats {
@@ -40,6 +44,22 @@ pub struct Sampler {
     net: Option<(u64, u64, Instant)>,
     per_process: std::collections::HashMap<u32, u64>,
     process_total: u64,
+    /// The Windows counter query for disk busy time, and one counter
+    /// per letter. Kept between readings: a busy share is the change
+    /// since the last one, so the first reading can only say 0.
+    disk_query: isize,
+    disk_counters: std::collections::HashMap<char, isize>,
+    disk_failed: bool,
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if self.disk_query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(PDH_HQUERY(self.disk_query as _));
+            }
+        }
+    }
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -72,7 +92,51 @@ impl Sampler {
             (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
         }
         self.net = Some((rx, tx, now));
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: disks(), down, up }
+        let mut disks = disks();
+        self.disk_busy(&mut disks);
+        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
+    }
+
+    /// Fill in how busy each disk is, from its "% Idle Time" counter.
+    /// The English counter name is asked for by name, so it works in
+    /// every Windows language. A counter that will not open, or a
+    /// first reading with nothing to compare against, leaves 0; the
+    /// free space beside it is read either way.
+    fn disk_busy(&mut self, disks: &mut [Disk]) {
+        if disks.is_empty() || self.disk_failed {
+            return;
+        }
+        unsafe {
+            if self.disk_query == 0 {
+                let mut q = PDH_HQUERY::default();
+                if PdhOpenQueryW(None, 0, &mut q) != 0 {
+                    self.disk_failed = true;
+                    return;
+                }
+                self.disk_query = q.0 as isize;
+            }
+            let query = PDH_HQUERY(self.disk_query as _);
+            for d in disks.iter() {
+                if let std::collections::hash_map::Entry::Vacant(e) = self.disk_counters.entry(d.letter) {
+                    let path = HSTRING::from(format!(r"\LogicalDisk({}:)\% Idle Time", d.letter));
+                    let mut c = PDH_HCOUNTER::default();
+                    if PdhAddEnglishCounterW(query, &path, 0, &mut c) == 0 {
+                        e.insert(c.0 as isize);
+                    }
+                }
+            }
+            if PdhCollectQueryData(query) != 0 {
+                return;
+            }
+            for d in disks.iter_mut() {
+                if let Some(c) = self.disk_counters.get(&d.letter) {
+                    let mut v = PDH_FMT_COUNTERVALUE::default();
+                    if PdhGetFormattedCounterValue(PDH_HCOUNTER(*c as _), PDH_FMT_DOUBLE, None, &mut v) == 0 && v.CStatus == 0 {
+                        d.busy = ledge_core::config::busy_fraction(v.Anonymous.doubleValue);
+                    }
+                }
+            }
+        }
     }
 
     /// The hungriest programs, processes of one program added together.
@@ -155,7 +219,7 @@ pub fn disks() -> Vec<Disk> {
             GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
             let mut b = [0u16; 64];
             let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
-            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total })
+            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
         })
         .collect()
 }

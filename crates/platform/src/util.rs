@@ -143,6 +143,8 @@ pub struct SystemLook {
     pub animations: bool,
     pub h24: bool,
     pub polish: bool,
+    /// The accent colour chosen in Windows, when it says one.
+    pub accent: Option<ledge_core::color::Color>,
 }
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -158,8 +160,19 @@ pub fn system_look() -> SystemLook {
             animations: anim.as_bool(),
             h24,
             polish: windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x15 || text(&lang).starts_with("pl"),
+            accent: windows_accent(),
         }
     }
+}
+
+/// The accent colour chosen in Windows settings. Windows keeps it as a
+/// `0xAABBGGRR` DWORD for the window manager, and again for the shell's
+/// menus; either will do, and neither is written here. Read afresh with
+/// the rest of the look, so changing it in Windows follows at once.
+fn windows_accent() -> Option<ledge_core::color::Color> {
+    reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor")
+        .or_else(|| reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentColorMenu"))
+        .map(ledge_core::config::windows_accent)
 }
 
 #[derive(Clone, Debug, PartialEq)]
