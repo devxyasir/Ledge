@@ -2,10 +2,12 @@
 use super::bar::*;
 use crate::state::*;
 use crate::ui::*;
+use ledge_core::agents::Phase;
 use ledge_core::config::{Count, Island, Seat};
 use ledge_core::date::{span, Date, DAY};
+use ledge_core::hooks::Detect;
 use ledge_core::i18n::{capital, plural, tr, weekday, weekday_short};
-use ledge_core::usage::{seats, Plan, Window};
+use ledge_core::usage::{seats, tokens_text, AgentStat, Plan, Window};
 use ledge_core::{rect, Rect};
 use ledge_platform::wins::Win;
 
@@ -79,7 +81,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
-            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
+            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + limits_height(st) - 10.0).min(max).min(640.0)),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -353,6 +355,172 @@ fn plans_height(st: &State) -> f32 {
     plans(st).map(|p| plan_height(p, utc(st))).sum()
 }
 
+/// One connected-agent row of the AI limits panel: Claude Code, Codex
+/// and OpenCode always have a row, connected or not, so the panel
+/// shows how each stands and guides the ones that are not connected
+/// yet. Hovering a row shows its stat card.
+struct AgentRow<'a> {
+    id: &'static str,
+    name: &'static str,
+    detect: Detect,
+    stat: Option<&'a AgentStat>,
+    plan: Option<&'a Plan>,
+    /// Hook sessions reporting now, most urgent phase first.
+    live: Vec<Phase>,
+}
+const AGENT_HEAD: f32 = 28.0;
+const AGENT_ROW: f32 = 58.0;
+fn agent_rows(st: &State) -> Vec<AgentRow<'_>> {
+    let now = utc(st);
+    [("claude", "Claude Code", st.claude_detect), ("codex", "Codex", st.codex_detect), ("opencode", "OpenCode", st.opencode_detect)]
+        .into_iter()
+        .map(|(id, name, detect)| {
+            let mut live: Vec<Phase> = st.agents.iter().flatten().filter(|a| a.source == id).map(|a| a.phase_now(now)).filter(|p| *p != Phase::Idle).collect();
+            live.sort_by_key(|p| p.priority());
+            AgentRow {
+                id,
+                name,
+                detect,
+                stat: st.agent_stats.iter().find(|s| s.id == id),
+                // The plan of the same name: Claude/Codex by id, OpenCode by maker.
+                plan: st.accounts.iter().find(|p| p.id == id || (id == "opencode" && p.maker == "OpenCode")),
+                live,
+            }
+        })
+        .collect()
+}
+fn agents_height() -> f32 {
+    AGENT_HEAD + 3.0 * AGENT_ROW + 10.0
+}
+/// The whole scrolled part: agent rows, then plan cards, or the guide
+/// when no plan numbers have arrived yet.
+fn limits_height(st: &State) -> f32 {
+    agents_height() + if plans(st).next().is_none() { 112.0 } else { plans_height(st) }
+}
+/// How the agent stands, in one phrase: what it is doing now wins over
+/// how it is connected.
+fn agent_state(row: &AgentRow) -> &'static str {
+    match row.live.first() {
+        Some(Phase::Approval) => tr("Needs your approval"),
+        Some(Phase::Question) => tr("Has a question"),
+        Some(Phase::Failed) => tr("Stopped with an error"),
+        Some(Phase::Working) => tr("Working now"),
+        Some(Phase::Done) => tr("Finished"),
+        _ => match row.detect {
+            Detect::Connected => tr("Connected"),
+            Detect::NeedsRepair => tr("Needs repair"),
+            Detect::Found => tr("Found, not connected"),
+            Detect::NotFound => tr("Not found on this PC"),
+        },
+    }
+}
+fn ago(now: i64, at: i64) -> String {
+    if at <= 0 {
+        tr("unknown").into()
+    } else if now - at < 90 {
+        tr("just now").into()
+    } else {
+        format!("{} {}", span(now - at), tr("ago"))
+    }
+}
+/// The hover stat card: state, sessions, usage, last activity, model,
+/// and the way to connect when it is not connected yet.
+fn agent_card(st: &State, row: &AgentRow) -> String {
+    let now = utc(st);
+    let stat = row.stat;
+    let mut lines = vec![format!("{} · {}", row.name, agent_state(row))];
+    lines.push(format!("{}: {}", tr("State"), agent_state(row)));
+    let reporting = row.live.len();
+    let on_pc = stat.and_then(|s| s.sessions);
+    let sessions = match (reporting, on_pc) {
+        (0, Some(n)) => plural(n, "session on this PC", "sessions on this PC", ["sesja na tym komputerze", "sesje na tym komputerze", "sesji na tym komputerze"]),
+        (r, Some(n)) => format!(
+            "{} · {}",
+            plural(r as u64, "session reporting now", "sessions reporting now", ["sesja zgłasza się teraz", "sesje zgłaszają się teraz", "sesji zgłasza się teraz"]),
+            plural(n, "on this PC", "on this PC", ["na tym komputerze", "na tym komputerze", "na tym komputerze"])
+        ),
+        (r, None) if r > 0 => plural(r as u64, "session reporting now", "sessions reporting now", ["sesja zgłasza się teraz", "sesje zgłaszają się teraz", "sesji zgłasza się teraz"]),
+        _ => tr("none seen yet").into(),
+    };
+    lines.push(format!("{}: {sessions}", tr("Sessions")));
+    if let Some(plan) = row.plan {
+        let usage: Vec<String> = plan.windows.iter().map(|w| format!("{} {} {}", window_name(w), percent(w.current(now).used / 100.0), tr("used"))).collect();
+        if !usage.is_empty() {
+            lines.push(format!("{}: {}", tr("Usage"), usage.join(" · ")));
+        }
+    }
+    if let Some(stat) = stat {
+        if let Some(tokens) = stat.tokens {
+            let mut line = format!("{}: {} {}", tr("Tokens"), tokens_text(tokens), tr(stat.tokens_what));
+            if let Some(cost) = stat.cost_usd {
+                line += &format!(" · ${cost:.2} {}", tr("this session"));
+            }
+            lines.push(line);
+        } else if let Some(cost) = stat.cost_usd {
+            lines.push(format!("{}: ${cost:.2} {}", tr("Cost"), tr("this session")));
+        }
+    }
+    let last = stat.map_or(0, |s| s.last).max(row.plan.map_or(0, |p| p.seen));
+    lines.push(format!("{}: {}", tr("Last activity"), ago(now, last)));
+    let model = stat.map_or("", |s| s.model.as_str());
+    lines.push(format!("{}: {}", tr("Model"), if model.is_empty() { tr("unknown") } else { model }));
+    match row.detect {
+        Detect::Connected => {}
+        Detect::NeedsRepair => lines.push(tr("Repair it in Settings, under Coding agents").into()),
+        Detect::Found if row.id == "codex" => lines.push(tr("Limits are read from its files. Hooks are read-only: Ledge never writes Codex's files").into()),
+        Detect::Found => lines.push(tr("Connect it in Settings, under Coding agents").into()),
+        Detect::NotFound => lines.push(tr("Install it in Settings, under Coding agents").into()),
+    }
+    lines.join("\n")
+}
+fn agent_row(ui: &mut Ui, r: Rect, row: &AgentRow) {
+    let (st, c, now) = (ui.st, ui.c, utc(ui.st));
+    ui.card(r);
+    // A state dot: green connected/working, amber needs you or repair,
+    // red failed, faint not here.
+    let dot = match row.live.first() {
+        Some(Phase::Approval | Phase::Question) => c.warn,
+        Some(Phase::Failed) => c.bad,
+        Some(Phase::Working | Phase::Done) => c.good,
+        _ => match row.detect {
+            Detect::Connected => c.good,
+            Detect::NeedsRepair => c.warn,
+            Detect::Found => c.accent,
+            Detect::NotFound => c.faint,
+        },
+    };
+    let mut q = r.inset(14.0, 10.0);
+    let icon = q.cut_left(30.0).center(28.0, 28.0);
+    let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(row.name)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(row.name.split(' ').next().unwrap_or(row.name))));
+    match app {
+        Some(a) => ui.picture(&IconRef::App(a.id.clone()), icon),
+        None => letter(ui.p, &c, row.name, icon),
+    }
+    ui.p.circle(icon.right() - 2.0, icon.bottom() - 2.0, 4.5, dot);
+    q.cut_left(11.0);
+    // The main limit, when there is one, as the row's number.
+    if let Some(w) = row.plan.and_then(|p| p.main(st.cfg.ai.number, now)) {
+        let shown = st.cfg.ai.shown(w.used / 100.0);
+        let text = percent(shown);
+        let wdt = ui.p.measure(&text, 15.0, 600) + 6.0;
+        ui.right(&text, rect(q.right() - wdt, q.y + 2.0, wdt, 22.0), 15.0, 600, if w.used > 80.0 { load_color(&c, w.used / 100.0) } else { c.text });
+        q.cut_right(wdt + 4.0);
+    }
+    ui.text(row.name, rect(q.x, q.y, q.w, 20.0), 13.5, 600, c.text);
+    let mut sub = agent_state(row).to_string();
+    if let Some(stat) = row.stat {
+        if !stat.model.is_empty() {
+            sub += &format!(" · {}", stat.model);
+        } else if let Some(tokens) = stat.tokens {
+            sub += &format!(" · {} {}", tokens_text(tokens), tr("tokens"));
+        }
+    }
+    ui.text(&sub, rect(q.x, q.y + 20.0, q.w, 18.0), 12.0, 400, c.dim);
+    let spot = ui.spot(r, row.name, 16.0, Act::Open(What::Settings(Page::Agents)));
+    spot.detail = agent_state(row).into();
+    spot.tip = Some(agent_card(st, row));
+}
+
 fn limits(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
@@ -362,13 +530,7 @@ fn limits(ui: &mut Ui, mut a: Rect) {
     title(ui, &mut a, tr("AI limits"), "");
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     a.cut_top(4.0);
-    if plans(st).next().is_none() {
-        let foot = a.cut_bottom(36.0);
-        ui.empty(a, g::BOLT, tr("No numbers yet"), tr("Choose where they should come from"));
-        ui.button(foot, None, tr("Choose sources"), Kind::Normal, Act::Open(What::Settings(Page::Ai)));
-        return;
-    }
-    ui.out.body = Some((a, plans_height(st)));
+    ui.out.body = Some((a, limits_height(st)));
 }
 fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     let (st, c, now) = (ui.st, ui.c, utc(ui.st));
@@ -633,20 +795,25 @@ fn app_windows(ui: &mut Ui, id: &str) {
 /// badge is on, else the browser's name as a tag for a browser
 /// window, else nothing. Returns the width taken.
 fn profile_or_browser_tag(ui: &mut Ui, mut h: Rect, w: &Win) -> f32 {
+    // The chip or tag keeps a minimum of title beside it: on a small
+    // card a long profile name ellipsises inside its pill instead of
+    // covering the icon or leaving the title no room at all. The close
+    // button was already cut from `h`, so neither can slide under it.
+    let avail = (h.w - 56.0).max(0.0);
     if let Some(profile) = &w.profile {
         if ui.st.cfg.windows.profile_badge {
-            return ui.profile_chip(h, profile);
+            return ui.profile_chip(rect(h.right() - avail, h.y, avail, h.h), profile);
         }
     }
     match ledge_core::tasks::browser_name(&w.exe) {
-        Some(browser) => {
-            let tag_w = ui.p.measure(browser, 10.5, 600) + 14.0;
+        Some(browser) if avail > 0.0 => {
+            let tag_w = (ui.p.measure(browser, 10.5, 600) + 14.0).min(avail);
             let tag = h.cut_right(tag_w).center(tag_w, 18.0);
             ui.p.fill(tag, 9.0, ui.c.card);
             ui.center(browser, tag, 10.5, 600, ui.c.dim);
             tag_w
         }
-        None => 0.0,
+        _ => 0.0,
     }
 }
 
@@ -736,7 +903,26 @@ pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
     if *w == What::Widget(Island::Ai) {
+        // The connected agents first, each with its hover stat card;
+        // the plan cards with the limit bars follow.
+        ui.text(tr("Connected agents"), a.cut_top(AGENT_HEAD).inset(2.0, 4.0), 12.5, 600, ui.c.dim);
+        for row in agent_rows(st) {
+            let r = a.cut_top(AGENT_ROW);
+            agent_row(ui, rect(r.x, r.y, r.w, r.h - 8.0), &row);
+        }
+        a.cut_top(2.0);
         let all: Vec<_> = plans(st).cloned().collect();
+        if all.is_empty() {
+            // No numbers yet: say where they come from and take the
+            // user to the connect rows, instead of an empty panel.
+            let mut guide = a.cut_top(104.0);
+            ui.card(guide);
+            guide = guide.inset(15.0, 12.0);
+            ui.text(tr("No numbers yet"), guide.cut_top(20.0), 13.5, 600, ui.c.text);
+            ui.para(tr("Connect Claude Code or OpenCode, or let Ledge read Codex's files, and the limits show here."), guide.cut_top(34.0), 12.5, ui.c.dim);
+            ui.button(guide.cut_top(32.0), None, tr("Connect agents"), Kind::Normal, Act::Open(What::Settings(Page::Agents)));
+            return;
+        }
         for p in &all {
             let r = a.cut_top(plan_height(p, utc(st)));
             plan(ui, rect(r.x, r.y, r.w, r.h - 10.0), p);

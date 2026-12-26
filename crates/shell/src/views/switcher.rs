@@ -68,11 +68,14 @@ pub fn draw(ui: &mut Ui) {
         if i < 9 {
             ui.center(&(i + 1).to_string(), t.cut_right(18.0), 11.0, 600, c.faint);
         }
+        // Keep a minimum of title: the chip ellipsises inside its pill
+        // on a narrow tile instead of covering the icon or the number.
+        let avail = (t.w - 48.0).max(0.0);
         if let Some(profile) = &win.profile {
-            let used = ui.profile_chip(t, profile);
+            let used = ui.profile_chip(rect(t.right() - avail, t.y, avail, t.h), profile);
             t.cut_right(used + 6.0);
-        } else if let Some(browser) = ledge_core::tasks::browser_name(&win.exe) {
-            let tag_w = ui.p.measure(browser, 10.5, 600) + 14.0;
+        } else if let Some(browser) = ledge_core::tasks::browser_name(&win.exe).filter(|_| avail > 0.0) {
+            let tag_w = (ui.p.measure(browser, 10.5, 600) + 14.0).min(avail);
             let tag = t.cut_right(tag_w).center(tag_w, 18.0);
             ui.p.fill(tag, 9.0, c.card);
             ui.center(browser, tag, 10.5, 600, c.dim);

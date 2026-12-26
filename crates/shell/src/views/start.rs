@@ -301,7 +301,8 @@ fn results(ui: &mut Ui, mut a: Rect) {
         // Whose window or app this is, picture and name, when the profile
         // is known; otherwise no chip rather than a guess.
         if let Some(profile) = &h.profile {
-            let used = ui.profile_chip(r, profile);
+            let avail = (r.w - 96.0).max(0.0);
+            let used = ui.profile_chip(rect(r.right() - avail, r.y, avail, r.h), profile);
             r.cut_right(used + 8.0);
         }
         if h.sub.is_empty() {
@@ -326,7 +327,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
     match &h.profile {
         // The chip stands where the sub line was, centred like it.
         Some(profile) => {
-            let w = ui.profile_chip_width(profile);
+            let w = ui.profile_chip_width(profile).min(sub.w);
             ui.profile_chip(rect(sub.cx() - w / 2.0, sub.y, w, sub.h), profile);
         }
         None => ui.center(if h.sub.is_empty() { h.kind } else { &h.sub }, sub, 12.0, 400, c.dim),
