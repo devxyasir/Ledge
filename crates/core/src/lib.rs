@@ -26,6 +26,7 @@ pub mod router;
 pub mod screen;
 pub mod scrollbar;
 pub mod search;
+pub mod seasons;
 pub mod settings_search;
 pub mod setup;
 pub mod stash;

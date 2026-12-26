@@ -3,6 +3,7 @@ use crate::agent::AgentCfg;
 pub use crate::agent::{Mode as AgentMode, Provider, SttEngine, TtsEngine, Voice};
 use crate::color::Color;
 use crate::feeds::Town;
+pub use crate::seasons::SeasonsCfg;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -200,6 +201,7 @@ pub struct Config {
     pub agent: AgentCfg,
     pub clock: ClockCfg,
     pub windows: WindowsCfg,
+    pub seasons: SeasonsCfg,
 }
 
 /// Windows and their previews. Kept apart from `bar` on purpose: these
@@ -769,6 +771,7 @@ impl Config {
             agent: section(&t, "agent"),
             clock: section(&t, "clock"),
             windows: section(&t, "windows"),
+            seasons: section(&t, "seasons"),
         };
         migrate_clock(&t, &mut c);
         migrate_agent(&t, &mut c);
@@ -855,6 +858,7 @@ impl Config {
                 self.bar = Bar { pins, start_pins, icons, ..d.bar };
             }
             "windows" => self.windows = d.windows,
+            "seasons" => self.seasons = d.seasons,
             "home" => self.home = d.home,
             "search" => {
                 // Pinned files are the user's, made in Start, not a
@@ -1296,6 +1300,33 @@ mod tests {
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(text.contains("icon_size = 32") && text.contains("middle_click_closes = true") && text.contains("disk_show = \"busy\"") && text.contains("accent = \"windows\""), "{text}");
         assert_eq!(Config::parse(&text), c);
+    }
+
+    #[test]
+    fn seasons_default_to_normal_and_round_trip() {
+        use crate::seasons::{Hemisphere, Intensity, Mode, Where};
+        // An old file with no [seasons] section: Normal, as before.
+        let c = Config::parse("[general]\nname = \"Ola\"\n");
+        assert_eq!((c.seasons.mode, c.seasons.hemisphere), (Mode::Normal, Hemisphere::North));
+        assert_eq!(Config::default().seasons, SeasonsCfg::default());
+        // A named season and its switches read as written.
+        let c = Config::parse("[seasons]\nmode = \"auto\"\nhemisphere = \"south\"\nintensity = \"light\"\nwhere = \"desktop\"\nsnowman = false\n");
+        assert_eq!((c.seasons.mode, c.seasons.hemisphere, c.seasons.intensity, c.seasons.place, c.seasons.snowman), (Mode::Auto, Hemisphere::South, Intensity::Light, Where::Desktop, false));
+        // A wrong value costs that value only.
+        let c = Config::parse("[seasons]\nmode = \"monsoon\"\nintensity = \"heavy\"\n[general]\nname = \"Ola\"\n");
+        assert_eq!((c.seasons.mode, c.seasons.intensity, c.general.name.as_str()), (Mode::Normal, Intensity::Heavy, "Ola"));
+        // Written and read back under [seasons].
+        let mut c = Config::default();
+        c.seasons.mode = Mode::Winter;
+        c.seasons.place = Where::Desktop;
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("[seasons]") && text.contains("mode = \"winter\"") && text.contains("where = \"desktop\""), "{text}");
+        assert_eq!(Config::parse(&text), c);
+        // Resetting the Seasons page touches only that page.
+        c.look.tint = 0.9;
+        c.reset_page("seasons");
+        assert_eq!(c.seasons, SeasonsCfg::default());
+        assert_eq!(c.look.tint, 0.9);
     }
     #[test]
     fn values_are_clamped() {
