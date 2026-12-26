@@ -57,6 +57,8 @@ pub enum Tick {
     /// What is being dragged hangs straight again.
     Level,
     Reveal,
+    /// The assistant's reply typing itself out.
+    Typing,
     /// Is the window on the pointer still wanted there?
     Haul,
     /// Icons of what is being started hop again.
@@ -614,6 +616,20 @@ impl App {
                     self.revealed = Some(s.m.id);
                     self.look_around();
                 }
+            }
+            Tick::Typing => {
+                let done = match self.st.agent_reveal {
+                    Some((i, started)) => {
+                        self.st.chat.get(i).is_none_or(|(_, text)| ledge_core::presence::reveal(text, started.elapsed().as_millis() as u64, ledge_core::presence::DEFAULT_CHARS_PER_SEC).done)
+                    }
+                    None => true,
+                };
+                if done {
+                    self.st.agent_reveal = None;
+                } else {
+                    self.after(Tick::Typing, 50);
+                }
+                self.dirty |= topic::AGENT;
             }
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
