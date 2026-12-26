@@ -11,18 +11,69 @@ use ledge_platform::wins::Win;
 
 const PAD: f32 = 18.0;
 const TOP: usize = 6;
-/// One window among those of an app. Big enough that its name and picture can be told from
-/// the next window of the same app at a glance.
-pub const PREVIEW: (f32, f32) = (260.0, 190.0);
+/// Preview cards in a row. One card is as big as the Windows &
+/// previews page says (`PreviewSize::card`); medium, 260 by 190, is
+/// what it has always been.
+pub const PREVIEW_COLS: usize = 4;
+/// The header row over one profile group of preview cards.
+const GROUP_HEAD: f32 = 30.0;
+
+/// How one app's window previews stand: the windows in display
+/// order, their profile groups, and where each card or compact row
+/// goes. The panel size, the drawing and dragging a card all read
+/// the same plan, so they cannot disagree.
+pub struct PreviewPlan {
+    pub order: Vec<isize>,
+    /// Each group: its profile (none for windows without one, or
+    /// when grouping is off) and how many windows stand in it.
+    pub groups: Vec<(Option<ledge_platform::browsers::WindowProfile>, usize)>,
+    pub layout: ledge_core::layout::PreviewLayout,
+    /// Rows instead of cards: more windows than the compact limit.
+    pub compact: bool,
+}
+impl PreviewPlan {
+    /// Which group the card at display place `n` stands in.
+    pub fn group_of(&self, n: usize) -> usize {
+        let mut left = n;
+        for (i, (_, count)) in self.groups.iter().enumerate() {
+            if left < *count {
+                return i;
+            }
+            left -= count;
+        }
+        self.groups.len().saturating_sub(1)
+    }
+}
+pub fn preview_plan(st: &State, id: &str) -> PreviewPlan {
+    let order = st.preview_display(id);
+    let mut groups: Vec<(Option<ledge_platform::browsers::WindowProfile>, usize)> = vec![];
+    if st.cfg.windows.group_by_profile {
+        for h in &order {
+            let profile = st.wins.iter().find(|w| w.hwnd == *h).and_then(|w| w.profile.clone());
+            match groups.last_mut() {
+                Some((last, count)) if last.as_ref().map(|p| (&p.browser, &p.dir)) == profile.as_ref().map(|p| (&p.browser, &p.dir)) => *count += 1,
+                _ => groups.push((profile, 1)),
+            }
+        }
+    }
+    if groups.is_empty() {
+        groups.push((None, order.len()));
+    }
+    // No group headers when there is only one profile to name.
+    let header = if st.cfg.windows.group_by_profile && groups.len() > 1 { GROUP_HEAD } else { 0.0 };
+    let compact = st.cfg.windows.compact(order.len());
+    let sizes: Vec<usize> = groups.iter().map(|g| g.1).collect();
+    let layout = ledge_core::layout::preview_layout(&sizes, st.cfg.windows.preview_size.card(), PREVIEW_COLS, header, compact);
+    PreviewPlan { order, groups, layout, compact }
+}
 
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
         What::Weather => (400.0, 376.0),
         What::Windows(id) => {
-            let n = windows(st, id).len().max(1);
-            let cols = n.min(4) as f32;
-            (cols * (PREVIEW.0 + 6.0) + 20.0, (n.div_ceil(4) as f32 * (PREVIEW.1 + 6.0) + 20.0).min(max))
+            let plan = preview_plan(st, id);
+            (plan.layout.size.0, plan.layout.size.1.min(max))
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
@@ -33,7 +84,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
             Island::Apps => {
-                let n = st.tasks.len().saturating_sub(ctx.apps).max(1);
+                let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
                 (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
             }
             _ => (300.0, 200.0),
@@ -42,14 +93,6 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     }
 }
 
-fn windows<'s>(st: &'s State, id: &str) -> Vec<&'s Win> {
-    // In the order the windows were opened, not front to back: front-to-back changes with
-    // every click, so the cards would trade places between one look and the next and there
-    // would be no telling which card is which window.
-    let mut list: Vec<&Win> = st.wins.iter().filter(|w| st.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
-    list.sort_by_key(|w| w.hwnd);
-    list
-}
 fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
     let mut h = a.cut_top(24.0);
     a.cut_top(6.0);
@@ -148,13 +191,36 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.out.body = Some((a, st.wallpapers.len().div_ceil(3) as f32 * 88.0));
         }
         Island::Apps => {
-            let rest = &st.tasks[ui.ctx.apps.min(st.tasks.len())..];
+            let tasks = st.tasks_on(ui.ctx.monitor);
+            let rest = &tasks[ui.ctx.apps.min(tasks.len())..];
             for (n, t) in rest.iter().enumerate() {
                 let r = rect(12.0 + (n % 5) as f32 * 84.0, 12.0 + (n / 5) as f32 * 86.0, 84.0, 86.0).inset(2.0, 2.0);
-                let name = st.app_name(&t.id);
-                let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
+                let name = st.app_name(&t.app);
+                // A per-profile icon says whose it is, like on the bar.
+                let profile = st.cfg.windows.profile_badge.then(|| st.task_profile(t)).flatten();
+                let spoken = match profile {
+                    Some(p) => format!("{name}, {} {}", p.name, tr("profile")),
+                    None => name.clone(),
+                };
+                let s = ui.spot(r, &spoken, 14.0, Act::App(t.id.clone()));
                 s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-                ui.picture(&IconRef::App(t.id.clone()), rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0));
+                s.tip = Some(match profile {
+                    Some(p) => format!("{name} · {}", p.name),
+                    None => name.clone(),
+                });
+                let icon = rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0);
+                ui.picture(&IconRef::App(t.app.clone()), icon);
+                if let Some(p) = profile {
+                    let badge = rect(icon.right() - 8.0, icon.bottom() - 8.0, 16.0, 16.0);
+                    match p.picture.as_ref().and_then(|f| st.icon(f)) {
+                        Some(b) => ui.p.image(&b, badge, 8.0, 1.0),
+                        None => {
+                            ui.p.fill(badge, 8.0, c.accent.alpha(0.35));
+                            let initial: String = p.name.chars().take(1).collect();
+                            ui.center(&initial, badge, 9.5, 700, c.text);
+                        }
+                    }
+                }
                 ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
                 if !t.windows.is_empty() {
                     let col = if st.alert(t) { c.warn } else { c.accent };
@@ -464,22 +530,93 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     }
 }
 
-/// All windows of one app, as live pictures.
+/// All windows of one app, as live pictures, grouped by browser
+/// profile when that is switched on, or as a compact list of rows
+/// when there are more windows than the compact limit allows. A card
+/// can be dragged sideways into a new place among its siblings; the
+/// others shift to the places they would take, and the slot it would
+/// land in is marked.
 fn app_windows(ui: &mut Ui, id: &str) {
     let (st, c) = (ui.st, ui.c);
-    let list = windows(st, id);
-    for (n, w) in list.iter().enumerate() {
-        let r = rect(13.0 + (n % 4) as f32 * (PREVIEW.0 + 6.0), 13.0 + (n / 4) as f32 * (PREVIEW.1 + 6.0), PREVIEW.0, PREVIEW.1);
+    let plan = preview_plan(st, id);
+    let list: Vec<&Win> = plan.order.iter().filter_map(|h| st.wins.iter().find(|w| w.hwnd == *h)).collect();
+    // One header over each profile group, when there is more than
+    // one profile to tell apart.
+    let mut stood = 0;
+    for (head, (profile, count)) in plan.layout.headers.iter().zip(&plan.groups) {
+        let mut h = *head;
+        let group_windows = list.get(stood..stood + count).unwrap_or(&[]);
+        stood += count;
+        let name = match profile {
+            Some(p) => {
+                let pic = h.cut_left(22.0).center(20.0, 20.0);
+                match p.picture.as_ref().and_then(|f| st.icon(f)) {
+                    Some(b) => ui.p.image(&b, pic, 10.0, 1.0),
+                    None => {
+                        ui.p.fill(pic, 10.0, c.accent.alpha(0.35));
+                        let initial: String = p.name.chars().take(1).collect();
+                        ui.center(&initial, pic, 11.0, 700, c.text);
+                    }
+                }
+                h.cut_left(8.0);
+                p.name.clone()
+            }
+            // Windows whose profile could not be known still say
+            // whose they are when they are all one browser's.
+            None => {
+                let mut browsers = group_windows.iter().filter_map(|w| ledge_core::tasks::browser_name(&w.exe));
+                match browsers.next() {
+                    Some(first) if browsers.all(|b| b == first) => first.into(),
+                    _ => tr("Other windows").into(),
+                }
+            }
+        };
+        let label = format!("{name} · {}", plural(*count as u64, "window", "windows", ["okno", "okna", "okien"]));
+        ui.text(&label, h, 13.0, 600, c.dim);
+    }
+    if plan.compact {
+        let drag = st.preview_drag.as_ref().filter(|d| d.group == id);
+        let order: Vec<usize> = (0..list.len()).filter(|n| drag.is_none_or(|d| list[*n].hwnd != d.hwnd)).chain((0..list.len()).filter(|n| drag.is_some_and(|d| list[*n].hwnd == d.hwnd))).collect();
+        for n in order {
+            let slot = plan.layout.slots[n];
+            let r = match drag.filter(|d| d.hwnd == list[n].hwnd) {
+                Some(d) => rect(slot.x, d.y, slot.w, slot.h),
+                None => slot,
+            };
+            compact_row(ui, list[n], r);
+        }
+        return;
+    }
+    let drag = st.preview_drag.as_ref().filter(|d| d.group == id);
+    // The held card is drawn last, over the ones it passes.
+    let order: Vec<usize> = (0..list.len()).filter(|n| drag.is_none_or(|d| list[*n].hwnd != d.hwnd)).chain((0..list.len()).filter(|n| drag.is_some_and(|d| list[*n].hwnd == d.hwnd))).collect();
+    for n in order {
+        let w = list[n];
+        let slot = plan.layout.slots[n];
+        let held = drag.filter(|d| d.hwnd == w.hwnd);
+        if held.is_some() {
+            // Where it lands if let go now.
+            ui.p.fill(slot, 15.0, c.accent.alpha(0.10));
+            ui.p.stroke(slot, 15.0, 1.5, c.accent.alpha(0.65));
+        }
+        let r = match held {
+            Some(d) => rect(d.x, d.y, slot.w, slot.h),
+            None => slot,
+        };
         let on = w.hwnd == st.active;
         // Every card has its own ground and edge, so four windows of one app read as four
         // things; the one in front is ringed in the accent colour and says so.
         ui.p.fill(r, 15.0, if on { c.accent.alpha(0.16) } else { c.card.alpha(0.55) });
         ui.p.stroke(r, 15.0, if on { 2.0 } else { 1.0 }, if on { c.accent } else { c.line });
         let spoken = match &w.profile {
-            Some(p) => format!("{}, {} {}", w.title, p.name, tr("profile")),
-            None => w.title.clone(),
+            Some(p) if st.cfg.windows.profile_badge => format!("{}, {} {}", w.title, p.name, tr("profile")),
+            _ => w.title.clone(),
         };
-        ui.spot(r, &spoken, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
+        let spot = ui.spot(r, &spoken, 15.0, Act::Window(w.hwnd));
+        spot.role = Role::Radio(on);
+        if list.len() > 1 {
+            spot.detail = tr("Drag to reorder").into();
+        }
         preview(ui, w, r, true);
         if on {
             let label = tr("In front");
@@ -490,13 +627,76 @@ fn app_windows(ui: &mut Ui, id: &str) {
         }
     }
 }
-/// The name of a window and what it looks like now. `closes`: with a button for that.
+
+/// The chip at the right end of a card's or row's header: the
+/// window's profile (picture and name) when it is known and the
+/// badge is on, else the browser's name as a tag for a browser
+/// window, else nothing. Returns the width taken.
+fn profile_or_browser_tag(ui: &mut Ui, mut h: Rect, w: &Win) -> f32 {
+    if let Some(profile) = &w.profile {
+        if ui.st.cfg.windows.profile_badge {
+            return ui.profile_chip(h, profile);
+        }
+    }
+    match ledge_core::tasks::browser_name(&w.exe) {
+        Some(browser) => {
+            let tag_w = ui.p.measure(browser, 10.5, 600) + 14.0;
+            let tag = h.cut_right(tag_w).center(tag_w, 18.0);
+            ui.p.fill(tag, 9.0, ui.c.card);
+            ui.center(browser, tag, 10.5, 600, ui.c.dim);
+            tag_w
+        }
+        None => 0.0,
+    }
+}
+
+/// One window as a compact row: icon, name, profile, close. The same
+/// click, middle click and close button as a card, without the
+/// picture, for when there are too many windows for cards.
+fn compact_row(ui: &mut Ui, w: &Win, r: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let on = w.hwnd == st.active;
+    ui.p.fill(r, 12.0, if on { c.accent.alpha(0.16) } else { c.card.alpha(0.55) });
+    ui.p.stroke(r, 12.0, if on { 2.0 } else { 1.0 }, if on { c.accent } else { c.line });
+    let spoken = match &w.profile {
+        Some(p) if st.cfg.windows.profile_badge => format!("{}, {} {}", w.title, p.name, tr("profile")),
+        _ => w.title.clone(),
+    };
+    let spot = ui.spot(r, &spoken, 12.0, Act::Window(w.hwnd));
+    spot.role = Role::Radio(on);
+    let owner = st.owner.get(&w.hwnd).cloned();
+    let app = owner.as_ref().map(|id| st.app_name(id)).unwrap_or_default();
+    let mut h = r.inset(12.0, 0.0);
+    if st.cfg.windows.close_button {
+        let x = h.cut_right(26.0);
+        ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("{} {}", tr("Close"), w.title), Act::CloseWindow(w.hwnd));
+    }
+    if let Some(id) = &owner {
+        ui.picture(&IconRef::App(id.clone()), h.cut_left(26.0).center(22.0, 22.0));
+        h.cut_left(9.0);
+    }
+    let used = profile_or_browser_tag(ui, h, w);
+    if used > 0.0 {
+        h.cut_right(used + 6.0);
+    }
+    let mut label = ledge_core::tasks::window_label(&w.title, &app).to_string();
+    if w.minimized {
+        label = format!("{label} · {}", tr("Minimised"));
+    }
+    if on {
+        label = format!("{label} · {}", tr("In front"));
+    }
+    ui.text(&label, h, 13.0, 600, c.text);
+}
+/// The name of a window and what it looks like now. `closes`: with a
+/// button for that, unless the Windows & previews page switched the
+/// close button off.
 fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool) {
     let owner = ui.st.owner.get(&w.hwnd).cloned();
     let app = owner.as_ref().map(|id| ui.st.app_name(id)).unwrap_or_default();
     let mut h = rect(r.x + 10.0, r.y + 5.0, r.w - 16.0, 28.0);
     let x = h.cut_right(26.0);
-    if closes {
+    if closes && ui.st.cfg.windows.close_button {
         ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("{} {}", tr("Close"), w.title), Act::CloseWindow(w.hwnd));
     }
     // Whose window it is, then what makes this one different from its siblings: the app's
@@ -505,17 +705,13 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool) {
         ui.picture(&IconRef::App(id.clone()), h.cut_left(22.0).center(19.0, 19.0));
         h.cut_left(7.0);
     }
-    // The profile this window belongs to, picture and name; when it cannot
-    // be known honestly, just the browser's name.
-    if let Some(profile) = &w.profile {
-        let used = ui.profile_chip(h, profile);
+    // The profile this window belongs to, picture and name, when the
+    // badge is on; when it cannot be known honestly, or the badge is
+    // off, just the browser's name. Every browser card says one or
+    // the other, never neither and never a guessed name.
+    let used = profile_or_browser_tag(ui, h, w);
+    if used > 0.0 {
         h.cut_right(used + 6.0);
-    } else if let Some(browser) = ledge_core::tasks::browser_name(&w.exe) {
-        let tag_w = ui.p.measure(browser, 10.5, 600) + 14.0;
-        let tag = h.cut_right(tag_w).center(tag_w, 18.0);
-        ui.p.fill(tag, 9.0, ui.c.card);
-        ui.center(browser, tag, 10.5, 600, ui.c.dim);
-        h.cut_right(6.0);
     }
     ui.text(ledge_core::tasks::window_label(&w.title, &app), h, 13.0, 600, ui.c.text);
     // The window in front leaves a row under its picture for its label: the live picture

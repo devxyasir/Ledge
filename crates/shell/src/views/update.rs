@@ -4,7 +4,7 @@ use crate::state::*;
 use crate::ui::*;
 use ledge_compose::painter::Shared;
 use ledge_core::i18n::tr;
-use ledge_core::release::{Note, Release, Version};
+use ledge_core::release::{Note, Release, UpdateStatus, Version};
 use ledge_core::{rect, Rect};
 
 const W: f32 = 440.0;
@@ -31,12 +31,17 @@ fn places<'a>(sh: &Shared, r: &'a Release, w: f32) -> (Vec<(&'a Note, Rect)>, f3
     });
     (list.collect(), y)
 }
+/// What went wrong, if something did: a failed check or a failed install,
+/// whichever the status line is reporting.
+fn trouble_text(st: &State) -> Option<String> {
+    match st.update.status() {
+        UpdateStatus::CheckFailed(e) | UpdateStatus::InstallFailed(e) => Some(e),
+        _ => None,
+    }
+}
 /// Room for what went wrong, if something did.
 fn trouble(st: &State, sh: &Shared) -> f32 {
-    match &st.update.stage {
-        Stage::Failed(e) => 16.0 + sh.measure(e, 12.5, 400, Some(W - 2.0 * PAD)).1.ceil().min(68.0),
-        _ => 0.0,
-    }
+    trouble_text(st).map_or(0.0, |e| 16.0 + sh.measure(&e, 12.5, 400, Some(W - 2.0 * PAD)).1.ceil().min(68.0))
 }
 
 pub fn size(st: &State, sh: &Shared, ctx: Ctx) -> (f32, f32) {
@@ -59,18 +64,23 @@ pub fn draw(ui: &mut Ui) {
     let newer = u.newer().is_some();
     let shown = u.release.as_ref().map_or(own, |r| r.version);
     ui.text(&format!("{} {shown}", ledge_core::APP), rect(head.x, head.y + 1.0, head.w, 25.0), 19.0, 600, c.text);
-    let sub = match (&u.stage, newer) {
-        (_, true) => tr("You have {}").replace("{}", &own.to_string()),
-        (Stage::Looking, _) => tr("Looking for a new version…").into(),
-        _ => tr("This is the newest version").into(),
+    let sub = if newer {
+        tr("You have {}").replace("{}", &own.to_string())
+    } else {
+        match u.status() {
+            UpdateStatus::Checking => tr("Checking for updates…").into(),
+            UpdateStatus::CheckFailed(_) => tr("Check failed").into(),
+            UpdateStatus::NotChecked => tr("Not checked yet").into(),
+            _ => tr("Up to date").into(),
+        }
     };
     ui.text(&sub, rect(head.x, head.y + 26.0, head.w, 18.0), 12.5, 400, c.dim);
 
     let mut foot = a.cut_bottom(FOOT);
     a.cut_bottom(18.0);
-    if let Stage::Failed(e) = &u.stage {
+    if let Some(e) = trouble_text(st) {
         let r = a.cut_bottom(trouble(st, ui.p.shared()));
-        ui.para(e, rect(r.x, r.y + 16.0, r.w, r.h - 16.0), 12.5, c.bad);
+        ui.para(&e, rect(r.x, r.y + 16.0, r.w, r.h - 16.0), 12.5, c.bad);
     }
     if let Some(r) = &u.release {
         a.cut_top(16.0);
@@ -88,8 +98,8 @@ pub fn draw(ui: &mut Ui) {
         }
     }
     let part = match u.stage {
-        Stage::Fetching(v) => Some((v, tr("Fetching the new version"))),
-        Stage::Ready => Some((1.0, tr("Starting it"))),
+        Stage::Fetching(v) => Some((v, format!("{} {}%", tr("Installing update…"), (v * 100.0) as u32))),
+        Stage::Ready => Some((1.0, tr("Starting it").to_string())),
         _ => None,
     };
     if let Some((v, label)) = part {
@@ -99,10 +109,10 @@ pub fn draw(ui: &mut Ui) {
         for (x, w, back, ink) in [(done, r.w - done, c.track, c.text), (0.0, done, c.accent, c.on_accent)] {
             ui.p.clip(rect(r.x + x, r.y, w, r.h));
             ui.p.fill(r, 14.0, back);
-            ui.center(label, r, 13.0, 600, ink);
+            ui.center(&label, r, 13.0, 600, ink);
             ui.p.unclip();
         }
-        ui.spot(r, label, 14.0, Act::None).glow = None;
+        ui.spot(r, &label, 14.0, Act::None).glow = None;
         return;
     }
     let mut last = |label: &str, kind, act| {
@@ -110,11 +120,16 @@ pub fn draw(ui: &mut Ui) {
         ui.button(foot.cut_right(w), None, label, kind, act);
         foot.cut_right(6.0);
     };
-    if newer {
-        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
+    if u.checking() {
+        // Nothing to press until the answer lands; the words say why.
+        last(tr("Checking…"), Kind::Normal, Act::None);
+        last(tr("Close"), Kind::Quiet, Act::Close);
+    } else if newer {
+        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Install update") }, Kind::Primary, Act::Update);
         last(tr("Later"), Kind::Quiet, Act::Close);
     } else {
-        last(tr("Close"), Kind::Normal, Act::Close);
+        last(tr("Check for updates"), Kind::Primary, Act::LookForUpdate);
+        last(tr("Close"), Kind::Quiet, Act::Close);
     }
 }
 

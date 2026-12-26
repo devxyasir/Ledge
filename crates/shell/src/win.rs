@@ -119,6 +119,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
         let [shell, explorer, call] = IDS.get();
         match m {
+            // Nothing here is ever erased or filled: the showing window
+            // is transparent wherever no glass stands, and the input
+            // window paints nothing at all. A background fill would be
+            // a solid band behind the bar.
+            WM_ERASEBKGND => return LRESULT(1),
             WM_MOUSEMOVE => {
                 if WATCHED.replace(me) != me {
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -223,7 +228,17 @@ pub fn register() -> Result<()> {
         let hi = GetModuleHandleW(None)?;
         IDS.set([RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated")), call_message()]);
         for name in [CLASS, HOST] {
-            let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: name, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
+            // No background brush: these windows are transparent except
+            // where glass is drawn, never filled behind the bar.
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(proc),
+                hInstance: hi.into(),
+                lpszClassName: name,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hbrBackground: HBRUSH::default(),
+                ..Default::default()
+            };
             if RegisterClassW(&wc) == 0 {
                 return Err(Error::from_thread());
             }
@@ -253,6 +268,13 @@ pub fn host() -> Result<isize> {
 
 /// A pair of windows covering one screen: one that shows things and lets every click through,
 /// and one that is invisible and takes the clicks, but only where something is shown.
+///
+/// Both are fully transparent except where glass stands: no redirection
+/// bitmap (whose opaque surface would cover what is behind), no class
+/// background brush, no erase fill, and the composition root has no brush
+/// of its own. The showing window is layered only so clicks pass through
+/// it; its alpha is 255 and every visual carries its own alpha, cleared
+/// to transparent black, so islands are all that is ever painted.
 pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
@@ -261,14 +283,46 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         let _ = SetLayeredWindowAttributes(show, COLORREF(0), 255, LWA_ALPHA);
         let input = CreateWindowExW(common, CLASS, &HSTRING::from(ledge_core::APP), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
         SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
+        let on = BOOL(1);
+        use windows::Win32::Graphics::Dwm::*;
+        // Only the showing window holds composition visuals, so only it
+        // may use host backdrop brushes for the live glass. The input
+        // window has no visuals and no backdrop: it paints nothing.
+        let _ = DwmSetWindowAttribute(show, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
         for h in [show, input] {
-            let on = BOOL(1);
-            use windows::Win32::Graphics::Dwm::*;
-            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
             // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
         Ok((id(show), id(input)))
+    }
+}
+
+/// The window that reserves the bar's strip as an appbar. It is exactly
+/// the strip, on the selected edge, and nothing else: invisible (empty
+/// region, so nothing of it can paint or take a click), never painted. The
+/// full-screen showing window is not the appbar, so Explorer and DWM
+/// never treat the whole overlay as a bar with a background of its own
+/// along the edge. Its window procedure is the usual one, so appbar
+/// notifications (`STRIP`) still arrive.
+pub fn strip_window(x: i32, y: i32, w: i32, h: i32) -> Result<isize> {
+    unsafe {
+        let hi = GetModuleHandleW(None)?;
+        let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let strip = CreateWindowExW(ex, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
+        // Alpha 255 like the showing window; the empty region below is
+        // what makes it invisible, so Explorer still sees an ordinary
+        // appbar window standing in the strip.
+        let _ = SetLayeredWindowAttributes(strip, COLORREF(0), 255, LWA_ALPHA);
+        SetWindowRgn(strip, Some(CreateRectRgn(0, 0, 0, 0)), false);
+        let on = BOOL(1);
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(strip, windows::Win32::Graphics::Dwm::DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+        Ok(id(strip))
+    }
+}
+/// Put a window at a place, without activating it or changing its order.
+pub fn place(h: isize, x: i32, y: i32, w: i32, hgt: i32) {
+    unsafe {
+        let _ = SetWindowPos(hwnd(h), None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 /// Let the window take clicks in these rounded boxes (`left, top, right, bottom, radius`) only.
