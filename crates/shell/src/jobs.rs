@@ -841,57 +841,51 @@ fn transcribe_as(link: &Link, cfg: ledge_core::agent::AgentCfg, wav: Vec<u8>, te
         let out = (|| {
             // A local engine with a command runs here; the provider engine
             // (and a custom one with nothing typed yet) goes to the endpoint.
-            if cfg.stt_engine != ledge_core::agent::SttEngine::Provider && !cfg.stt_cmd.trim().is_empty() {
-                return local_stt(&cfg, &wav);
+            if ledge_core::voice::local_listener(&cfg) {
+                match local_stt(&cfg, &wav) {
+                    Ok(text) => return Ok(text),
+                    Err(why) => {
+                        voice_log("stt fallback", &why);
+                        if cfg.provider.is_cli() || !cfg.provider.hears() {
+                            return Err(format!("{why} {}", tr("Details are in voice.log, in Ledge's folder.")));
+                        }
+                        // The provider hears it instead; the test says
+                        // so, a real command just gets its words.
+                        return provider_stt(&cfg, &wav).map(|text| if test { format!("{text} ({})", tr("the local program failed, so the provider heard this")) } else { text });
+                    }
+                }
             }
-            if cfg.provider.is_cli() {
-                return Err(tr("A connected agent does not turn speech into text. Install a Whisper model below for voice on this PC, or type instead.").to_string());
-            }
-            if !cfg.provider.hears() {
-                return Err(tr("This provider does not turn speech into text. Use OpenAI or a custom endpoint for voice, or type instead.").to_string());
-            }
-            let key = agent_key(&cfg);
-            let boundary = "ledge-voice-boundary";
-            let mut body = Vec::new();
-            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n").as_bytes());
-            // Auto names no language: the provider detects it.
-            if let Some(code) = cfg.lang.provider_code() {
-                body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{code}\r\n").as_bytes());
-            }
-            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
-            body.extend_from_slice(&wav);
-            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-            let url = format!("{}/audio/transcriptions", cfg.url());
-            let text = os::web::post_form(&url, key.as_deref(), &format!("multipart/form-data; boundary={boundary}"), &body)
-                .map_err(|e| format!("{} ({})", tr("Speech could not be turned into text"), e.message().chars().take(160).collect::<String>()))?;
-            let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| tr("Speech could not be turned into text").to_string())?;
-            v.get("text").and_then(|t| t.as_str()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).ok_or_else(|| tr("I did not catch that").to_string())
+            provider_stt(&cfg, &wav)
         })();
         link.send(if test { Msg::VoiceTestTranscript(out) } else { Msg::Transcript(out) });
     });
 }
 
-/// Split a user-written local command into program and arguments, honouring
-/// double quotes. No shell is involved.
-fn split_cmd(cmd: &str) -> Vec<String> {
-    let mut out = vec![];
-    let mut cur = String::new();
-    let mut quoted = false;
-    for ch in cmd.chars() {
-        match ch {
-            '"' => quoted = !quoted,
-            ' ' | '\t' if !quoted => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
-        }
+/// The provider turns speech into text, for the Provider engine and
+/// as the fallback when a local program fails.
+fn provider_stt(cfg: &ledge_core::agent::AgentCfg, wav: &[u8]) -> Result<String, String> {
+    if cfg.provider.is_cli() {
+        return Err(tr("A connected agent does not turn speech into text. Install a Whisper model below for voice on this PC, or type instead.").to_string());
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if !cfg.provider.hears() {
+        return Err(tr("This provider does not turn speech into text. Use OpenAI or a custom endpoint for voice, or type instead.").to_string());
     }
-    out
+    let key = agent_key(&cfg);
+    let boundary = "ledge-voice-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n").as_bytes());
+    // Auto names no language: the provider detects it.
+    if let Some(code) = cfg.lang.provider_code() {
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{code}\r\n").as_bytes());
+    }
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let url = format!("{}/audio/transcriptions", cfg.url());
+    let text = os::web::post_form(&url, key.as_deref(), &format!("multipart/form-data; boundary={boundary}"), &body)
+        .map_err(|e| format!("{} ({})", tr("Speech could not be turned into text"), e.message().chars().take(160).collect::<String>()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| tr("Speech could not be turned into text").to_string())?;
+    v.get("text").and_then(|t| t.as_str()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).ok_or_else(|| tr("I did not catch that").to_string())
 }
 
 /// Local speech-to-text, whisper.cpp small by recommendation: the recording
@@ -902,7 +896,11 @@ fn local_stt(cfg: &ledge_core::agent::AgentCfg, wav: &[u8]) -> Result<String, St
     std::fs::write(&file, wav).map_err(|e| e.to_string())?;
     // {lang} is "auto" when the language setting is Auto: whisper.cpp
     // detects the spoken language itself with `-l auto`.
-    let parts: Vec<String> = split_cmd(&cfg.stt_cmd).iter().map(|a| a.replace("{file}", &file.to_string_lossy()).replace("{lang}", cfg.lang.code())).collect();
+    if let ledge_core::voice::Health::Missing(missing) = ledge_core::voice::health(&cfg.stt_cmd, |f| std::path::Path::new(f).exists()) {
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("{} {}", tr("A voice file is missing:"), missing.join(", ")));
+    }
+    let parts = ledge_core::voice::expand(&cfg.stt_cmd, &[("file", &file.to_string_lossy()), ("lang", cfg.lang.code())]);
     let Some((prog, args)) = parts.split_first() else {
         let _ = std::fs::remove_file(&file);
         return Err(tr("The local speech program did not run. Check its path in Settings, under AI agent.").to_string());
@@ -922,8 +920,9 @@ fn local_stt(cfg: &ledge_core::agent::AgentCfg, wav: &[u8]) -> Result<String, St
         .collect();
     let text = text.join(" ");
     if !out.status.success() && text.is_empty() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        let why = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(180).collect::<String>();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        voice_log("stt stderr", &stderr);
+        let why = ledge_core::voice::short_reason(&stderr);
         return Err(if why.is_empty() {
             tr("The local speech program failed. Check its path and model file in Settings, under AI agent.").to_string()
         } else {
@@ -1041,59 +1040,92 @@ pub fn preview_voice(link: &Link, cfg: ledge_core::agent::AgentCfg, voice: Optio
     });
 }
 
+/// Append to `%LOCALAPPDATA%\Ledge\voice.log`: the full stderr of a
+/// failed local voice program, so a short message in Settings never
+/// has to carry the whole story. No spoken words are written.
+fn voice_log(what: &str, detail: &str) {
+    use std::io::Write;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("voice.log")) {
+        let _ = writeln!(f, "{at} {what}: {}", detail.trim());
+    }
+}
+
+/// Speak with the Windows voice and say who spoke.
+fn speak_windows(cfg: &ledge_core::agent::AgentCfg, text: &str, lang: &str, voice: Option<&str>) -> Result<String, String> {
+    let name = voice.unwrap_or(&cfg.voice_name);
+    // A named preview must prove that voice, not a silent stand-in.
+    let used = os::tts::speak_now(text, lang, name, voice.is_some_and(|v| !v.trim().is_empty()))?;
+    Ok(if used.is_empty() { tr("Spoke with the Windows voice.").to_string() } else { format!("{} {used}.", tr("Spoke with")) })
+}
+
 /// Speak `text` now on this thread through the chosen engine, and say who
 /// spoke or why nobody did. A local command may use {text}, {lang} and
 /// {output}: with {output}, Ledge hands it a WAV path and plays the file
 /// it writes, which is how Kokoro through sherpa-onnx works.
 fn speak_text(cfg: &ledge_core::agent::AgentCfg, text: &str, lang: &str, voice: Option<&str>) -> Result<String, String> {
     use ledge_core::agent::TtsEngine;
-    if cfg.tts_engine == TtsEngine::Windows || cfg.tts_cmd.trim().is_empty() {
-        let name = voice.unwrap_or(&cfg.voice_name);
-        // A named preview must prove that voice, not a silent stand-in.
-        let used = os::tts::speak_now(text, lang, name, voice.is_some_and(|v| !v.trim().is_empty()))?;
-        return Ok(if used.is_empty() { tr("Spoke with the Windows voice.").to_string() } else { format!("{} {used}.", tr("Spoke with")) });
+    use ledge_core::voice::{health, speaker, Health, Speaker};
+    // The chosen engine decides, and a named Windows voice is a
+    // Windows choice even when Kokoro is installed.
+    if speaker(cfg, voice) == Speaker::Windows {
+        return speak_windows(cfg, text, lang, voice);
     }
-    if cfg.tts_engine == TtsEngine::Kokoro && lang != "en" {
-        return Err(tr("Kokoro-82M here speaks English only. Choose English for the preview, or pick the Windows voice for Urdu and Hindi.").to_string());
-    }
-    let output = std::env::temp_dir().join(format!("ledge-voice-out-{}.wav", std::process::id()));
-    let _ = std::fs::remove_file(&output);
-    let parts: Vec<String> = split_cmd(&cfg.tts_cmd).iter().map(|a| a.replace("{text}", text).replace("{lang}", lang).replace("{output}", &output.to_string_lossy())).collect();
-    let Some((prog, args)) = parts.split_first() else {
-        return Err(tr("The local voice command is empty. Install Kokoro below, or type a command.").to_string());
-    };
-    let out = run_timed(prog, args, Duration::from_secs(120));
-    let out = match out {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = std::fs::remove_file(&output);
-            return Err(e);
+    let local = (|| -> Result<String, String> {
+        if cfg.tts_engine == TtsEngine::Kokoro && lang != "en" {
+            return Err(tr("Kokoro-82M here speaks English only.").to_string());
         }
-    };
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&output);
-        let why = String::from_utf8_lossy(&out.stderr);
-        let why = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(180).collect::<String>();
-        return Err(if why.is_empty() {
-            tr("The local voice program failed. Check its path and model files in Settings, under AI agent.").to_string()
-        } else {
-            format!("{} {why}", tr("The local voice program failed:"))
-        });
-    }
-    if cfg.tts_cmd.contains("{output}") {
-        let ready = std::fs::metadata(&output).map(|m| m.len() > 44).unwrap_or(false);
-        if !ready {
-            let _ = std::fs::remove_file(&output);
-            return Err(tr("The local voice program wrote no sound file. Check the {output} part of its command in Settings.").to_string());
+        // Health first: a half-finished install fails here with the
+        // missing file named, not inside the program as a cryptic
+        // "Error in generating audio".
+        if let Health::Missing(missing) = health(&cfg.tts_cmd, |f| std::path::Path::new(f).exists()) {
+            return Err(format!("{} {}", tr("A voice file is missing:"), missing.join(", ")));
         }
-        let played = os::tts::play_file_now(&output);
+        let output = std::env::temp_dir().join(format!("ledge-voice-out-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&output);
-        played?;
+        let parts = ledge_core::voice::expand(&cfg.tts_cmd, &[("text", text), ("lang", lang), ("output", &output.to_string_lossy())]);
+        let Some((prog, args)) = parts.split_first() else {
+            return Err(tr("The local voice command is empty. Install Kokoro below, or type a command.").to_string());
+        };
+        let out = run_timed(prog, args, Duration::from_secs(120)).inspect_err(|e| voice_log("tts start", e))?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&output);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            voice_log("tts stderr", &stderr);
+            let why = ledge_core::voice::short_reason(&stderr);
+            return Err(if why.is_empty() {
+                tr("The local voice program failed. Check its path and model files in Settings, under AI agent.").to_string()
+            } else {
+                format!("{} {why}", tr("The local voice program failed:"))
+            });
+        }
+        if cfg.tts_cmd.contains("{output}") {
+            let ready = std::fs::metadata(&output).map(|m| m.len() > 44).unwrap_or(false);
+            if !ready {
+                let _ = std::fs::remove_file(&output);
+                return Err(tr("The local voice program wrote no sound file. Check the {output} part of its command in Settings.").to_string());
+            }
+            let played = os::tts::play_file_now(&output);
+            let _ = std::fs::remove_file(&output);
+            played?;
+        }
+        Ok(match cfg.tts_engine {
+            TtsEngine::Kokoro => tr("Spoke with Kokoro-82M on this PC.").to_string(),
+            _ => tr("Spoke with the local voice program.").to_string(),
+        })
+    })();
+    match local {
+        Ok(done) => Ok(done),
+        // Fail protection: the words still get spoken, by the
+        // selected Windows voice, and the message says exactly that.
+        Err(why) => {
+            voice_log("tts fallback", &why);
+            match speak_windows(cfg, text, lang, None) {
+                Ok(spoke) => Ok(format!("{why} {spoke} {}", tr("Details are in voice.log, in Ledge's folder."))),
+                Err(win) => Err(format!("{why} {win}")),
+            }
+        }
     }
-    Ok(match cfg.tts_engine {
-        TtsEngine::Kokoro => tr("Spoke with Kokoro-82M on this PC.").to_string(),
-        _ => tr("Spoke with the local voice program.").to_string(),
-    })
 }
 
 /// Look for 9Router on this PC. Runs `9router --version` when found; the
