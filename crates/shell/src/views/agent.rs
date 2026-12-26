@@ -54,7 +54,7 @@ pub fn draw(ui: &mut Ui) {
     let dot = if cfg.mic_on && cfg.voice != Voice::Off { c.good } else { c.faint };
     ui.p.circle(status.x + 18.0, status.cy(), 4.5, dot);
     let screen = if cfg.screen_agent { format!("  \u{b7}  {}", tr("Screen agent on")) } else { String::new() };
-    ui.text(&format!("{mic}  \u{b7}  {mode}{screen}"), rect(status.x + 30.0, status.y, status.w - 40.0, status.h), 12.5, 600, c.text);
+    ui.text(&format!("{}  \u{b7}  {mic}  \u{b7}  {mode}{screen}", tr(st.agent_presence.label_key())), rect(status.x + 30.0, status.y, status.w - 40.0, status.h), 12.5, 600, c.text);
     if cfg.mode == Mode::Full {
         ui.p.circle(status.right() - 18.0, status.cy(), 4.5, c.bad);
     }
@@ -182,7 +182,12 @@ pub fn draw(ui: &mut Ui) {
     }
     a.cut_top(8.0);
     // Conversation.
-    let foot_h = if st.agent_pending.is_some() { 118.0 } else { 62.0 };
+    let suggestions = if cfg.proactive && !st.agent_busy {
+        st.wins.iter().find(|w| w.hwnd == st.active).map(|w| ledge_core::presence::proactive_suggestions(&w.exe, &w.title, true)).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let foot_h = (if st.agent_pending.is_some() { 118.0 } else { 62.0 }) + if suggestions.is_empty() { 0.0 } else { 42.0 };
     let mut foot = a.cut_bottom(foot_h);
     if st.chat.is_empty() && st.agent_status.is_empty() && st.screen_run.is_none() {
         ui.empty(a, g::BOLT, tr("Ask me anything"), tr("Try: open Chrome, Chrome kholo, desktop dikhao, volume 40"));
@@ -199,6 +204,21 @@ pub fn draw(ui: &mut Ui) {
         ui.button(row[0], None, tr("Allow once"), Kind::Primary, Act::AgentApprove(true));
         ui.button(row[1], None, tr("Deny"), Kind::Normal, Act::AgentApprove(false));
         foot.cut_top(6.0);
+    }
+    if !suggestions.is_empty() {
+        let mut chips = foot.cut_top(42.0);
+        for sug in &suggestions {
+            let w = (ui.p.measure(tr(sug.label), 12.5, 600) + 28.0).min(chips.w);
+            if w < 60.0 {
+                break;
+            }
+            let chip = chips.cut_left(w).center(w, 34.0);
+            ui.p.fill(chip, 17.0, c.card);
+            ui.p.stroke(chip, 17.0, 1.0, c.accent.alpha(0.5));
+            ui.center(tr(sug.label), chip, 12.5, 600, c.text);
+            ui.spot(chip, tr(sug.label), 17.0, Act::AgentQuick(sug.prompt.clone()));
+            chips.cut_left(8.0);
+        }
     }
     // Composer: mic, words, send.
     let mut row = foot.cut_top(48.0);
@@ -232,7 +252,11 @@ pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
     a.cut_top(4.0);
-    for (user, text) in &st.chat {
+    for (i, (user, full)) in st.chat.iter().enumerate() {
+        let text: &str = match st.agent_reveal {
+            Some((at, started)) if at == i => ledge_core::presence::revealed_text(full, started.elapsed().as_millis() as u64, ledge_core::presence::DEFAULT_CHARS_PER_SEC),
+            _ => full,
+        };
         let h = bubble_h(ui, text, a.w);
         let w = (a.w * 0.82).min(ui.p.measure(text, 13.5, 400) + 30.0).max(90.0);
         let mut row = a.cut_top(h + 8.0);
