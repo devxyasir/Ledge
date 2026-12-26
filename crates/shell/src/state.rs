@@ -11,7 +11,7 @@ use ledge_core::release::{CheckState, Release, UpdateStatus, Version};
 use ledge_core::stash::{Sort, Stash};
 use ledge_core::store::{OwnEvent, ScreenTime, Todo};
 use ledge_core::tasks::Task;
-use ledge_core::usage::Plan;
+use ledge_core::usage::{AgentStat, Plan};
 use ledge_platform as os;
 use ledge_platform::image::Pixels;
 use std::cell::RefCell;
@@ -216,8 +216,28 @@ pub enum Act {
     AgentSend,
     /// The mic button: push-to-talk record, or the listening switch.
     AgentMic,
+    /// Preview the chosen voice, or one named Windows voice when given.
+    VoicePreview(Option<String>),
+    /// Record a short sample and show what speech-to-text makes of it.
+    VoiceTestStart,
+    VoiceTestCancel,
+    /// Open the install consent row for one setup item.
+    SetupAsk(ledge_core::setup::Item),
+    /// Repair an installed setup item, through the same consent row.
+    SetupRepair(ledge_core::setup::Item),
+    SetupBack,
+    /// Consent given: run the exact install the row showed.
+    SetupStart(ledge_core::setup::Item),
+    SetupCancel,
+    /// Point the voice fields at an installed item, no download.
+    SetupUse(ledge_core::setup::Item),
+    SetupCheck,
+    SetupOpenLog,
+    SettingsSearchClear,
     AgentApprove(bool),
     AgentClear,
+    /// The screen agent's kill switch: stop the task now.
+    AgentStop,
     AgentKeyDelete,
     Media(os::media::Cmd),
     Timer(i64),
@@ -561,6 +581,8 @@ pub struct State {
     pub stash: Stash,
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
+    /// Claude Code / Codex / OpenCode on this PC, from their own files.
+    pub agent_stats: Vec<AgentStat>,
     pub found: crate::jobs::Found,
     pub github: Vec<(Date, u8, u32)>,
     pub update: Update,
@@ -592,6 +614,8 @@ pub struct State {
     /// How each coding agent stands here: not found, found, connected, or
     /// pointing at an old Ledge and needing repair (design 5.1).
     pub claude_detect: ledge_core::hooks::Detect,
+    /// Codex, read-only: found, and whether a hook already calls Ledge.
+    pub codex_detect: ledge_core::hooks::Detect,
     pub opencode_detect: ledge_core::hooks::Detect,
     /// OpenCode's path and version from read-only detection (files only,
     /// never executed); `None` is not detected.
@@ -607,8 +631,24 @@ pub struct State {
     pub agent_pending: Option<ledge_core::agent::ToolCall>,
     /// What the assistant is doing, in plain words.
     pub agent_status: String,
+    /// The screen agent's current (or last) task and its narrated plan.
+    pub screen_run: Option<ledge_core::screen::ScreenRun>,
+    /// Which screen task answers belong to; stopping bumps it, so a
+    /// late answer from a stopped task is dropped.
+    pub screen_gen: u64,
     pub agent_key_saved: bool,
     pub router: RouterUi,
+    /// Last voice preview result in Settings, and whether one is speaking.
+    pub voice_preview: String,
+    pub voice_preview_busy: bool,
+    /// The speech-to-text test in Settings.
+    pub voice_test: ledge_core::agent::VoiceTest,
+    /// Install state per setup item, the open consent row, the one
+    /// running install, and the last install log lines.
+    pub setup: std::collections::BTreeMap<ledge_core::setup::Item, ledge_core::setup::Phase>,
+    pub setup_consent: Option<(ledge_core::setup::Item, bool)>,
+    pub setup_running: Option<ledge_core::setup::Item>,
+    pub setup_log: Vec<String>,
     /// The settings as they were when the open settings page was
     /// opened, for its Undo. One level: the page you are on.
     pub settings_snapshot: Option<(Page, Config)>,
@@ -729,6 +769,7 @@ impl State {
             stash: Default::default(),
             screen: Default::default(),
             accounts: vec![],
+            agent_stats: vec![],
             found: Default::default(),
             github: vec![],
             update: Update::default(),
@@ -752,6 +793,7 @@ impl State {
             switch: vec![],
             monitor: 0,
             claude_detect: Default::default(),
+            codex_detect: Default::default(),
             opencode_detect: Default::default(),
             opencode_info: None,
             antigravity_detect: Default::default(),
@@ -761,8 +803,17 @@ impl State {
             agent_busy: false,
             agent_pending: None,
             agent_status: String::new(),
+            screen_run: None,
+            screen_gen: 0,
             agent_key_saved: false,
             router: RouterUi::default(),
+            voice_preview: String::new(),
+            voice_preview_busy: false,
+            voice_test: Default::default(),
+            setup: Default::default(),
+            setup_consent: None,
+            setup_running: None,
+            setup_log: vec![],
             settings_snapshot: None,
             settings_open: false,
             settings_highlight: None,
