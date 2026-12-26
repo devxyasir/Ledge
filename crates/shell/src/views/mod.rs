@@ -90,7 +90,8 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
-        What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
+        What::Island(I::Ai) => LIMITS | CLOCK,
+        What::Widget(I::Ai) => LIMITS | CLOCK | AGENT,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
@@ -184,7 +185,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Carried(_) => st.cfg.windows.preview_size.card(),
         What::Agent => agent::size(ctx),
         What::Menu(m) => menu::size(st, sh, m),
-        What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
+        What::Tip(t) => tip_size(sh, t),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
     }
@@ -194,6 +195,17 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
 pub fn flows(a: &What, b: &What) -> bool {
     matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
 }
+/// A one-line tip is a bubble; a tip with lines is a stat card: the
+/// first line its title, the rest `Label: value` rows.
+fn tip_size(sh: &Shared, t: &str) -> (f32, f32) {
+    let lines: Vec<&str> = t.lines().collect();
+    if lines.len() <= 1 {
+        return (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0);
+    }
+    let w = lines.iter().map(|l| sh.measure(l, 12.5, 400, None).0).fold(0.0f32, f32::max).min(380.0).ceil() + 32.0;
+    (w.max(240.0), 22.0 + lines.len() as f32 * 21.0)
+}
+
 /// A tip that names a colour shows it too.
 fn swatch(t: &str) -> Option<ledge_core::color::Color> {
     t.starts_with('#').then(|| ledge_core::color::Color::parse(t)).flatten()
@@ -205,7 +217,13 @@ pub fn radius(w: &What, h: f32) -> f32 {
         What::Island(_) => (h / 2.0).min(24.0),
         What::Menu(_) => 18.0,
         What::Carried(_) => 15.0,
-        What::Tip(_) => 11.0,
+        What::Tip(t) => {
+            if t.contains('\n') {
+                18.0
+            } else {
+                11.0
+            }
+        }
         What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
         _ => 28.0,
     }
@@ -228,6 +246,25 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Menu(m) => menu::draw(ui, m),
         What::Tip(t) => {
             let mut a = ui.p.area();
+            if t.contains('\n') {
+                // The stat card: title, a hairline, then label/value
+                // rows with the values right-aligned.
+                a = a.inset(16.0, 11.0);
+                for (n, line) in t.lines().enumerate() {
+                    let r = a.cut_top(21.0);
+                    if n == 0 {
+                        ui.text(line, r, 13.5, 600, ui.c.text);
+                        ui.p.fill(ledge_core::rect(r.x, r.bottom() + 2.0, r.w, 1.0), 0.5, ui.c.line);
+                    } else if let Some((label, value)) = line.split_once(": ").filter(|(label, _)| label.chars().count() <= 18) {
+                        let w = ui.p.measure(value, 12.5, 600) + 8.0;
+                        ui.right(value, ledge_core::rect(r.right() - w, r.y, w, r.h), 12.5, 600, ui.c.text);
+                        ui.text(label, ledge_core::rect(r.x, r.y, r.w - w, r.h), 12.5, 400, ui.c.dim);
+                    } else {
+                        ui.text(line, r, 12.5, 400, ui.c.dim);
+                    }
+                }
+                return;
+            }
             if let Some(c) = swatch(t) {
                 a.cut_left(9.0);
                 ui.p.fill(a.cut_left(16.0).center(16.0, 16.0), 5.0, c);

@@ -28,7 +28,13 @@ pub fn draw(ui: &mut Ui) {
     ui.p.icon(g::BOLT, orb, 17.0, c.on_accent);
     head.cut_left(12.0);
     ui.text(tr("Assistant"), rect(head.x, head.y + 1.0, head.w, 22.0), 16.0, 600, c.text);
-    let model = if cfg.enabled { format!("{} \u{b7} {}", cfg.provider.name(), cfg.model_name()) } else { tr("Off — switch it on in settings").to_string() };
+    let model = if !cfg.enabled {
+        tr("Off — switch it on in settings").to_string()
+    } else if cfg.provider.is_cli() && cfg.model.trim().is_empty() {
+        format!("{} \u{b7} {}", cfg.provider.name(), tr("its own model"))
+    } else {
+        format!("{} \u{b7} {}", cfg.provider.name(), cfg.model_name())
+    };
     ui.text(&model, rect(head.x, head.y + 23.0, head.w, 18.0), 12.0, 400, c.dim);
     a.cut_top(10.0);
     // Status line: mic, voice mode and permission mode, always visible.
@@ -47,7 +53,8 @@ pub fn draw(ui: &mut Ui) {
     let mode = if cfg.mode == Mode::Ask { tr("Asks first") } else { tr("Full mode") };
     let dot = if cfg.mic_on && cfg.voice != Voice::Off { c.good } else { c.faint };
     ui.p.circle(status.x + 18.0, status.cy(), 4.5, dot);
-    ui.text(&format!("{mic}  \u{b7}  {mode}"), rect(status.x + 30.0, status.y, status.w - 40.0, status.h), 12.5, 600, c.text);
+    let screen = if cfg.screen_agent { format!("  \u{b7}  {}", tr("Screen agent on")) } else { String::new() };
+    ui.text(&format!("{mic}  \u{b7}  {mode}{screen}"), rect(status.x + 30.0, status.y, status.w - 40.0, status.h), 12.5, 600, c.text);
     if cfg.mode == Mode::Full {
         ui.p.circle(status.right() - 18.0, status.cy(), 4.5, c.bad);
     }
@@ -134,6 +141,40 @@ pub fn draw(ui: &mut Ui) {
             }
         }
     }
+    // The screen agent's plan, live: seeing, thinking, acting, done.
+    // The last lines stay on show after it finishes; Stop is the kill
+    // switch while it works.
+    if let Some(run) = &st.screen_run {
+        a.cut_top(10.0);
+        let shown: Vec<_> = run.steps.iter().rev().take(5).collect();
+        let card_h = 34.0 + shown.len() as f32 * 19.0;
+        let mut card = a.cut_top(card_h);
+        ui.p.fill(card, 14.0, c.card);
+        if run.active {
+            ui.p.stroke(card, 14.0, 1.0, c.accent.alpha(0.55));
+        }
+        card = card.inset(12.0, 6.0);
+        let mut head = card.cut_top(24.0);
+        if run.active {
+            let stop = head.cut_right(86.0).center(82.0, 24.0);
+            ui.button(stop, Some(g::STOP), tr("Stop"), Kind::Normal, Act::AgentStop);
+            head.cut_right(6.0);
+        }
+        ui.p.icon(g::SCREEN, head.cut_left(22.0), 14.0, c.accent);
+        ui.text(&format!("{}  \u{b7}  {} {}/{}", tr("Screen agent"), tr("step"), run.taken, run.limit), rect(head.x, head.y, head.w, head.h), 12.5, 600, c.text);
+        for step in shown.iter().rev() {
+            let row = card.cut_top(19.0);
+            let dot = match step.phase {
+                ledge_core::screen::Phase::Seeing => c.accent,
+                ledge_core::screen::Phase::Thinking => c.dim,
+                ledge_core::screen::Phase::Acting => c.warn,
+                ledge_core::screen::Phase::Done => c.good,
+                ledge_core::screen::Phase::Stopped | ledge_core::screen::Phase::Failed => c.bad,
+            };
+            ui.p.circle(row.x + 5.0, row.cy(), 3.5, dot);
+            ui.text(&format!("{}: {}", tr(step.phase.label()), step.text), rect(row.x + 16.0, row.y, row.w - 16.0, row.h), 12.0, 400, c.text);
+        }
+    }
     if st.agent_pending.is_some() {
         a.cut_top(6.0);
         let wait = a.cut_top(22.0);
@@ -143,7 +184,7 @@ pub fn draw(ui: &mut Ui) {
     // Conversation.
     let foot_h = if st.agent_pending.is_some() { 118.0 } else { 62.0 };
     let mut foot = a.cut_bottom(foot_h);
-    if st.chat.is_empty() && st.agent_status.is_empty() {
+    if st.chat.is_empty() && st.agent_status.is_empty() && st.screen_run.is_none() {
         ui.empty(a, g::BOLT, tr("Ask me anything"), tr("Try: open Chrome, Chrome kholo, desktop dikhao, volume 40"));
     } else {
         ui.out.body = Some((a, chat_height(ui, a.w)));
