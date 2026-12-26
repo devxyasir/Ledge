@@ -76,7 +76,19 @@ pub fn draw(ui: &mut Ui, p: Page) {
     // keystroke, half-typed words included; a result jumps to its
     // page and highlights its row there.
     let query = ui.st.draft(Field::SettingsSearch).trim().to_string();
-    ui.field(nav.cut_top(38.0), Field::SettingsSearch, tr("Search settings"), Some(g::SEARCH), 13.0);
+    {
+        let mut row = nav.cut_top(38.0);
+        if query.is_empty() {
+            ui.field(row, Field::SettingsSearch, tr("Search settings"), Some(g::SEARCH), 13.0);
+        } else {
+            // A clear press beside the field, so leaving a filter is one
+            // press and never a hunt for the text to delete.
+            let clear = row.cut_right(38.0);
+            row.cut_right(6.0);
+            ui.field(row, Field::SettingsSearch, tr("Search settings"), Some(g::SEARCH), 13.0);
+            ui.icon_button(clear.center(32.0, 32.0), g::CLOSE, tr("Clear search"), Act::SettingsSearchClear);
+        }
+    }
     nav.cut_top(8.0);
     if query.is_empty() {
         for (heading, pages) in GROUPS {
@@ -101,22 +113,35 @@ pub fn draw(ui: &mut Ui, p: Page) {
             nav.cut_top(2.0);
         }
     } else {
-        let hits = ledge_core::settings_search::search(&query);
-        if hits.is_empty() {
-            let r = nav.cut_top(44.0);
-            ui.para(tr("No setting matches that"), r.inset(11.0, 0.0), 12.5, c.dim);
-        }
-        for hit in hits.iter().take(10) {
-            let target = page_of(hit.page);
-            let r = nav.cut_top(46.0).inset(0.0, 1.5);
-            let label = tr(hit.label);
-            let spot = ui.spot(r, label, 12.0, Act::SettingsJump(target, hit.label));
-            spot.detail = page(target).1.into();
-            if target == p {
-                ui.out.ring = Some((r, 12.0));
+        // Filtered settings, grouped under their page: the page name is
+        // said once as a heading, each hit is one short row, and the
+        // count says how much the filter found in all.
+        let all = ledge_core::settings_search::search(&query);
+        let groups = ledge_core::settings_search::grouped(&query, 12);
+        if all.is_empty() {
+            let r = nav.cut_top(64.0);
+            ui.para(tr("No setting matches that. Try a shorter word, like mic, voice or install."), r.inset(11.0, 0.0), 12.5, c.dim);
+        } else {
+            let shown: usize = groups.iter().map(|(_, entries)| entries.len()).sum();
+            let count = if shown < all.len() { format!("{} {} {}", shown, tr("of"), all.len()) } else { format!("{}", all.len()) };
+            let r = nav.cut_top(22.0);
+            ui.text(&format!("{count} {}", if all.len() == 1 { tr("result") } else { tr("results") }), r.inset(11.0, 0.0), 11.0, 600, c.faint);
+            for (page_key, entries) in &groups {
+                let target = page_of(page_key);
+                let h = nav.cut_top(22.0);
+                ui.text(page(target).1, h.inset(11.0, 0.0), 11.0, 600, c.dim);
+                for hit in entries {
+                    let r = nav.cut_top(34.0).inset(0.0, 1.0);
+                    let label = tr(hit.label);
+                    let spot = ui.spot(r, label, 12.0, Act::SettingsJump(target, hit.label));
+                    spot.detail = page(target).1.into();
+                    if target == p {
+                        ui.out.ring = Some((r, 12.0));
+                    }
+                    ui.text(label, rect(r.x + 11.0, r.y, r.w - 22.0, r.h), 13.0, 600, c.text);
+                }
+                nav.cut_top(4.0);
             }
-            ui.text(label, rect(r.x + 11.0, r.y + 5.0, r.w - 22.0, 19.0), 13.0, 600, c.text);
-            ui.text(page(target).1, rect(r.x + 11.0, r.y + 24.0, r.w - 22.0, 16.0), 11.5, 400, c.faint);
         }
     }
     ui.p.fill(rect(a.x, a.y + 16.0, 1.0, a.h - 32.0), 0.0, c.line);
@@ -142,9 +167,11 @@ pub fn draw(ui: &mut Ui, p: Page) {
     }
     ui.text(page(p).1, head, 20.0, 600, c.text);
     a.cut_top(8.0);
-    // Measure the page by laying it out without painting.
+    // Measure the page by laying it out without painting, at the width
+    // the rows will really get: the scrollbar gutter stays free on the
+    // right, so no card or button ever sits under the bar.
     let h = {
-        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
+        let mut l = List { ui, a: rect(0.0, 0.0, ledge_core::scrollbar::content_width(a.w), 1e5), dry: true, sections: 0 };
         rows(&mut l, p);
         1e5 - l.a.h
     };
@@ -152,14 +179,17 @@ pub fn draw(ui: &mut Ui, p: Page) {
 }
 
 pub fn body(ui: &mut Ui, p: Page) {
-    let a = ui.p.area();
-    rows(&mut List { ui, a, dry: false }, p);
+    let mut a = ui.p.area();
+    a.w = ledge_core::scrollbar::content_width(a.w);
+    rows(&mut List { ui, a, dry: false, sections: 0 }, p);
 }
 
 struct List<'u, 'a, 'p> {
     ui: &'u mut Ui<'a, 'p>,
     a: Rect,
     dry: bool,
+    /// Sections laid out so far; the first needs less room above it.
+    sections: u32,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
@@ -174,16 +204,28 @@ impl List<'_, '_, '_> {
             .settings_highlight
             .is_some_and(|label| [label, tr(label)].iter().any(|label| title == *label || title.strip_prefix(label).is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric()))))
     }
+    /// A section heading that separates its cards from the section
+    /// above: real space before it, an accent tick, the name, and a
+    /// hairline running to the gutter. The first section on a page
+    /// keeps only a little room, under the page title.
     fn section(&mut self, s: &str) {
-        self.a.cut_top(8.0);
-        let r = self.a.cut_top(28.0);
+        self.a.cut_top(if self.sections == 0 { 4.0 } else { 24.0 });
+        self.sections += 1;
+        let r = self.a.cut_top(30.0);
         if !self.dry {
+            let c = self.ui.c;
             if self.highlighted(s) {
-                self.ui.p.fill(r, 10.0, self.ui.c.accent.alpha(0.18));
-                self.ui.p.stroke(r, 10.0, 1.5, self.ui.c.accent);
+                self.ui.p.fill(r, 10.0, c.accent.alpha(0.18));
+                self.ui.p.stroke(r, 10.0, 1.5, c.accent);
                 self.ui.out.ring = Some((r, 10.0));
             }
-            self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
+            self.ui.p.fill(rect(r.x + 4.0, r.cy() - 7.0, 3.0, 14.0), 1.5, c.accent);
+            let w = self.ui.p.measure(s, 12.5, 600);
+            self.ui.text(s, rect(r.x + 14.0, r.y, w + 8.0, r.h), 12.5, 600, c.text);
+            let line_x = r.x + 14.0 + w + 14.0;
+            if line_x < r.right() - 8.0 {
+                self.ui.p.fill(rect(line_x, r.cy() - 0.5, r.right() - 8.0 - line_x, 1.0), 0.0, c.line);
+            }
         }
     }
     /// Inline controls use the padded content area. A switch uses the entire card.
@@ -191,7 +233,7 @@ impl List<'_, '_, '_> {
         self.card(title, sub, ctl).map(|r| r.inset(ROW_PAD, 0.0))
     }
     fn card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
-        let r = self.a.cut_top(if sub.is_empty() { 50.0 } else { 62.0 }).inset(0.0, 3.0);
+        let r = self.a.cut_top(if sub.is_empty() { 52.0 } else { 64.0 }).inset(0.0, 4.0);
         if self.dry {
             return None;
         }
@@ -433,6 +475,60 @@ impl List<'_, '_, '_> {
             if let Some(s) = self.ui.out.spots.last_mut() {
                 s.detail = title.into();
             }
+        }
+    }
+    /// A card with a progress bar and one button: an install at work.
+    /// `fraction` is None when no honest percent exists, like an npm run;
+    /// the bar then shows a short moving-looking block, never a number.
+    fn progress_row(&mut self, title: &str, sub: &str, fraction: Option<f32>, label: &str, act: Act) {
+        let r = self.a.cut_top(86.0).inset(0.0, 3.0);
+        if self.dry {
+            return;
+        }
+        let c = self.ui.c;
+        self.ui.p.fill(r, ROW_RADIUS, c.card);
+        let bw = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        self.ui.text(title, rect(r.x + ROW_PAD, r.y + 9.0, r.w - 2.0 * ROW_PAD - bw - 14.0, 20.0), 13.5, 400, c.text);
+        self.ui.text(sub, rect(r.x + ROW_PAD, r.y + 29.0, r.w - 2.0 * ROW_PAD - bw - 14.0, 18.0), 12.0, 400, c.faint);
+        self.ui.button(rect(r.right() - ROW_PAD - bw, r.y + 14.0, bw, 32.0), None, label, Kind::Normal, act).detail = title.into();
+        let track = rect(r.x + ROW_PAD, r.y + 58.0, r.w - 2.0 * ROW_PAD, 8.0);
+        self.ui.p.fill(track, 4.0, c.track.alpha(0.55));
+        let w = match fraction {
+            Some(f) => (track.w * f.clamp(0.0, 1.0)).max(8.0),
+            None => track.w * 0.18,
+        };
+        self.ui.p.fill(rect(track.x, track.y, w, track.h), 4.0, c.accent);
+    }
+    /// A card with a row of small action chips under its text: one preview
+    /// button per Windows voice, without changing the choice above it.
+    fn action_chips(&mut self, title: &str, sub: &str, chips: &[(String, Act)], busy: bool) {
+        let r = self.a.cut_top(92.0).inset(0.0, 3.0);
+        if self.dry {
+            return;
+        }
+        let c = self.ui.c;
+        self.ui.p.fill(r, ROW_RADIUS, c.card);
+        if self.highlighted(title) {
+            self.ui.p.fill(r, ROW_RADIUS, c.accent.alpha(0.14));
+            self.ui.p.stroke(r, ROW_RADIUS, 1.5, c.accent);
+            self.ui.out.ring = Some((r, ROW_RADIUS));
+        }
+        self.ui.text(title, rect(r.x + ROW_PAD, r.y + 9.0, r.w - 2.0 * ROW_PAD, 20.0), 13.5, 400, c.text);
+        self.ui.text(sub, rect(r.x + ROW_PAD, r.y + 29.0, r.w - 2.0 * ROW_PAD, 18.0), 12.0, 400, c.faint);
+        let mut x = r.x + ROW_PAD;
+        for (label, act) in chips {
+            let w = self.ui.p.measure(label, 12.5, 600) + 26.0;
+            if x + w > r.right() - ROW_PAD {
+                break;
+            }
+            let chip = rect(x, r.y + 52.0, w, 28.0);
+            if busy {
+                self.ui.p.fill(chip, 13.0, c.track.alpha(0.45));
+                self.ui.center(label, chip.inset(6.0, 0.0), 12.5, 600, c.faint);
+            } else {
+                self.ui.button(chip, None, label, Kind::Normal, act.clone()).detail = format!("{title}: {label}");
+            }
+            x += w + 8.0;
         }
     }
     fn note(&mut self, s: &str) {
@@ -728,7 +824,7 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Agents => {
             l.section(tr("Coding agents"));
-            l.note(tr("Ledge watches Claude Code, OpenCode and Antigravity through the files they write on this PC. No port is opened and nothing is sent anywhere. Who is working, who needs you and who is done shows in the pill and the assistant overview."));
+            l.note(tr("Ledge watches Claude Code, Codex, OpenCode and Antigravity through the files they write on this PC. No port is opened and nothing is sent anywhere. Who is working, who needs you and who is done shows in the pill and the assistant overview."));
             // Who is doing what, grouped by project, with how long the
             // current phase has lasted.
             {
@@ -770,6 +866,27 @@ fn rows(l: &mut List, p: Page) {
                 }
                 Detect::NeedsRepair => {
                     l.button("Claude Code", tr("Needs repair: it points to an old Ledge. Repair connects this copy"), tr("Repair"), Act::ClaudeSetup);
+                }
+            }
+            // Codex is read-only: detection and hook status only.
+            // Ledge reads its limits and session files, never writes
+            // its config and never opens auth.json.
+            match st.codex_detect {
+                Detect::NotFound => {
+                    l.row("Codex", tr("Not found on this PC"), 0.0);
+                }
+                Detect::Found => {
+                    l.row("Codex", tr("Found. Limits are read from its files; no Ledge hook is registered"), 0.0);
+                }
+                Detect::Connected => {
+                    let sub = match crate::install::agent_status("codex") {
+                        Some(s) => format!("{} · {s}", tr("Connected: its hook reports here")),
+                        None => tr("Connected: its hook reports here while it works").into(),
+                    };
+                    l.row("Codex", &sub, 0.0);
+                }
+                Detect::NeedsRepair => {
+                    l.row("Codex", tr("Its Ledge hook points to an old Ledge. Ledge never writes Codex's files, so fix the path there"), 0.0);
                 }
             }
             for (tool, detect) in [(ledge_core::hooks::Tool::OpenCode, st.opencode_detect), (ledge_core::hooks::Tool::Antigravity, st.antigravity_detect)] {
@@ -822,6 +939,12 @@ fn rows(l: &mut List, p: Page) {
                     }
                 }
             }
+            l.section(tr("Install coding tools"));
+            l.note(tr("Detection only reads files and PATH; nothing is run to look. Installing shows the exact command first and runs it only when you press Install now. Sign-in stays yours, and connecting a tool to Ledge stays a separate step above."));
+            for item in ledge_core::setup::Item::TOOLS {
+                setup_row(l, item);
+            }
+            setup_log_rows(l);
             l.section(tr("Alert me when"));
             l.note(tr("A toast in the pill when a connected tool changes phase. T3 Code follows the Agents choice under Notifications."));
             l.toggle(tr("Needs approval"), tr("It waits for your permission"), cfg.alerts.agent_approval, |c| c.alerts.agent_approval ^= true);
@@ -846,7 +969,7 @@ fn rows(l: &mut List, p: Page) {
                 let sub = match r.phase {
                     Phase::Off => tr("Off. Nothing runs and nothing is asked until you turn it on"),
                     Phase::Checking => tr("Looking on this PC…"),
-                    Phase::NotInstalled => tr("On, but 9Router is not installed. Ledge will not install it for you"),
+                    Phase::NotInstalled => tr("On, but 9Router is not installed. Install it below, or get it yourself"),
                     Phase::Blocked => tr("On, but this 9Router cannot be used. See below"),
                     Phase::NeedsConsent => tr("On. Confirm the three points below before Ledge starts it"),
                     Phase::Starting => tr("Starting on 127.0.0.1 and fetching its models…"),
@@ -885,13 +1008,15 @@ fn rows(l: &mut List, p: Page) {
                         }
                     }
                     // The install options, shared by missing and blocked:
-                    // the official repository, and the command to copy.
-                    // Copy or link only; Ledge never installs it.
+                    // install here after consent, the official repository,
+                    // or the command to copy and run yourself. Installing
+                    // never starts 9Router and never reads a key.
                     let install_options = |l: &mut List| {
+                        setup_row(l, ledge_core::setup::Item::Router);
                         l.button(tr("Get 9Router"), "github.com/decolua/9router", tr("Open"), Act::Url(ledge_core::router::INSTALL_URL.into()));
                         l.button(
                             ledge_core::router::INSTALL_COMMAND,
-                            tr("Copy this and run it in your own terminal. Ledge does not install it"),
+                            tr("Or copy this and run it in your own terminal"),
                             if r.copied_install { tr("Copied") } else { tr("Copy") },
                             Act::RouterCopyInstall,
                         );
@@ -910,7 +1035,7 @@ fn rows(l: &mut List, p: Page) {
                                     l.note(&format!("{} {}", tr("Only its config folder was found:"), found.path));
                                 }
                             }
-                            l.note(tr("9Router is not installed on this PC. Ledge looked in PATH, the usual install places and its config folders. Install it yourself from the official repository, then look again."));
+                            l.note(tr("9Router is not installed on this PC. Ledge looked in PATH, the usual install places and its config folders. Install it here, or get it from the official repository, then look again."));
                             install_options(l);
                         }
                         Phase::Blocked => {
@@ -1022,23 +1147,68 @@ fn rows(l: &mut List, p: Page) {
             l.button(tr("Open the assistant"), tr("Chat, speak, and approve what it may do"), tr("Open"), Act::Open(What::Agent));
             l.pick(
                 tr("Model provider"),
-                tr("DeepSeek, OpenAI, OpenRouter, a local Ollama, or your own endpoint"),
-                &Provider::ALL.iter().map(|p| (p.name(), cfg.agent.provider == *p, Rc::new(move |c: &mut Config| c.agent.provider = *p) as Change)).collect::<Vec<_>>(),
+                tr("DeepSeek, OpenAI, OpenRouter, a local Ollama, your own endpoint, or a connected coding agent on this PC"),
+                &Provider::ALL
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name(),
+                            cfg.agent.provider == *p,
+                            Rc::new(move |c: &mut Config| {
+                                // Another agent is another consent.
+                                if c.agent.provider != *p {
+                                    c.agent.cli_consent = false;
+                                }
+                                c.agent.provider = *p;
+                            }) as Change,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
             );
-            l.field(tr("Endpoint"), tr("Empty uses the provider address. https://, or http:// on this PC only"), Field::AgentUrl, cfg.agent.provider.base_url());
-            l.field(tr("Model"), tr("Empty uses the provider's usual model"), Field::AgentModel, cfg.agent.provider.model());
-            l.field(
-                tr("API key"),
-                if st.agent_key_saved { tr("Saved in the Windows credential store. Type a new one to replace it") } else { tr("Kept in the Windows credential store, never in the settings file") },
-                Field::AgentKey,
-                if st.agent_key_saved { "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" } else { "sk-\u{2026}" },
-            );
-            if st.agent_key_saved {
-                l.button(tr("Saved API key"), "", tr("Remove"), Act::AgentKeyDelete);
+            if cfg.agent.provider.is_cli() {
+                // The assistant's brain is a tool already signed in
+                // here. Consent first, exact terms, no key anywhere.
+                let detect = match cfg.agent.provider {
+                    Provider::ClaudeCode => st.claude_detect,
+                    Provider::Codex => st.codex_detect,
+                    _ => st.opencode_detect,
+                };
+                let name = cfg.agent.provider.label();
+                match detect {
+                    ledge_core::hooks::Detect::NotFound => {
+                        l.row(name, tr("Not found on this PC. Install it under Coding agents, then sign in there"), 0.0);
+                    }
+                    ledge_core::hooks::Detect::NeedsRepair => {
+                        l.row(name, tr("Found here. Its Ledge hook points to an old Ledge; chat still works"), 0.0);
+                    }
+                    _ => {
+                        l.row(name, tr("Found on this PC"), 0.0);
+                    }
+                }
+                l.toggle(
+                    tr("Ask it as the assistant"),
+                    tr("Consent: Ledge runs it headlessly with your message and recent chat, read-only, and stops it after 120 seconds. It uses its own sign-in; Ledge never reads or stores its credentials, and no API key is sent"),
+                    cfg.agent.cli_consent,
+                    |c| c.agent.cli_consent ^= true,
+                );
+                l.field(tr("Model"), tr("Empty uses the agent's own chosen model"), Field::AgentModel, tr("the agent's own model"));
+                l.note(tr("Replies are labelled with the agent's name. It answers with words only: Ledge actions still ask you first, as below. Voice needs a local Whisper model, under Voice and microphone."));
+            } else {
+                l.field(tr("Endpoint"), tr("Empty uses the provider address. https://, or http:// on this PC only"), Field::AgentUrl, cfg.agent.provider.base_url());
+                l.field(tr("Model"), tr("Empty uses the provider's usual model"), Field::AgentModel, cfg.agent.provider.model());
+                l.field(
+                    tr("API key"),
+                    if st.agent_key_saved { tr("Saved in the Windows credential store. Type a new one to replace it") } else { tr("Kept in the Windows credential store, never in the settings file") },
+                    Field::AgentKey,
+                    if st.agent_key_saved { "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" } else { "sk-\u{2026}" },
+                );
+                if st.agent_key_saved {
+                    l.button(tr("Saved API key"), "", tr("Remove"), Act::AgentKeyDelete);
+                }
             }
             if let Some(problem) = cfg.agent.problem() {
                 if cfg.agent.enabled {
-                    l.note(problem);
+                    l.note(tr(problem));
                 }
             }
             l.section(tr("Voice and microphone"));
@@ -1103,6 +1273,25 @@ fn rows(l: &mut List, p: Page) {
                 Field::AgentStt,
                 "whisper-cli -m ggml-small-q5_1.bin -l {lang} -f {file}",
             );
+            {
+                use ledge_core::agent::VoiceTest;
+                let (sub, label, act): (String, &str, Option<Act>) = match &st.voice_test {
+                    VoiceTest::Idle => (tr("Records five seconds, then shows what the engine above heard. Nothing is sent as a command").into(), tr("Test"), Some(Act::VoiceTestStart)),
+                    VoiceTest::Recording => (tr("Recording… speak now, in the language above").into(), tr("Cancel"), Some(Act::VoiceTestCancel)),
+                    VoiceTest::Transcribing => (tr("Turning the sample into text…").into(), tr("Working…"), None),
+                    VoiceTest::Heard(_) => (tr("Heard the sample below. Test again any time").into(), tr("Test again"), Some(Act::VoiceTestStart)),
+                    VoiceTest::Failed(_) => (tr("The test failed. The reason is below; fix it and test again").into(), tr("Test again"), Some(Act::VoiceTestStart)),
+                };
+                match act {
+                    Some(act) => l.button_primary(tr("Test speech-to-text"), &sub, label, act),
+                    None => l.button_off(tr("Test speech-to-text"), &sub, label),
+                }
+                match &st.voice_test {
+                    VoiceTest::Heard(text) => l.note(&format!("{} \u{201c}{text}\u{201d}", tr("Heard:"))),
+                    VoiceTest::Failed(why) => l.note(why),
+                    _ => {}
+                }
+            }
             l.pick(
                 tr("Text-to-speech engine"),
                 tr("The Windows voice, Kokoro-82M on this PC, or a custom command"),
@@ -1114,9 +1303,9 @@ fn rows(l: &mut List, p: Page) {
             );
             l.field(
                 tr("Local text-to-speech"),
-                tr("Kokoro-82M through sherpa-onnx: fast, good voice, Hindi and English. Empty uses the Windows voice. Use {text} and {lang}"),
+                tr("Kokoro-82M through sherpa-onnx: fast, good English voice on this PC. Empty uses the Windows voice. Use {text}, {lang} and {output}"),
                 Field::AgentTts,
-                "sherpa-onnx-offline-tts --text={text}",
+                "sherpa-onnx-offline-tts --output-filename={output} {text}",
             );
             // Known Windows voices by language, short name on the segment,
             // full name in the settings. One Windows does not have falls
@@ -1129,9 +1318,40 @@ fn rows(l: &mut List, p: Page) {
                 }
                 l.pick(tr("Voice"), tr("The Windows voice by name, when Windows has it. Auto follows the language"), &voices);
             }
+            {
+                use ledge_core::agent::Lang as AgentLang;
+                let sub = if cfg.agent.tts_engine == TtsEngine::Kokoro && !matches!(cfg.agent.lang, AgentLang::Auto | AgentLang::English) {
+                    tr("Kokoro-82M here speaks English only. Choose English, or pick the Windows voice for Urdu and Hindi")
+                } else if cfg.agent.lang == AgentLang::Auto {
+                    tr("Speaks a sample in English. Auto follows your words, so it has no sample of its own")
+                } else {
+                    tr("Speaks a sample in the language above, through the chosen engine")
+                };
+                if st.voice_preview_busy {
+                    l.button_off(tr("Preview voice"), sub, tr("Speaking…"));
+                } else {
+                    l.button_primary(tr("Preview voice"), sub, tr("Preview"), Act::VoicePreview(None));
+                }
+                if !st.voice_preview.is_empty() && !st.voice_preview_busy {
+                    l.note(&st.voice_preview);
+                }
+                if cfg.agent.tts_engine == TtsEngine::Windows {
+                    let mut chips: Vec<(String, Act)> = vec![(tr("Auto").to_string(), Act::VoicePreview(Some(String::new())))];
+                    for (name, _) in ledge_core::agent::WINDOWS_VOICES {
+                        chips.push((name.strip_prefix("Microsoft ").unwrap_or(name).to_string(), Act::VoicePreview(Some(name.to_string()))));
+                    }
+                    l.action_chips(tr("Preview a Windows voice"), tr("Hear each voice in the language above, without changing the choice"), &chips, st.voice_preview_busy);
+                }
+            }
             l.button("whisper.cpp", tr("Small multilingual model for listening on this PC"), tr("Open"), Act::Url("https://github.com/ggml-org/whisper.cpp".into()));
             l.button("Kokoro-82M", tr("Small fast voice model for speaking on this PC"), tr("Open"), Act::Url("https://huggingface.co/hexgrad/Kokoro-82M".into()));
             l.note(tr("With a local speech-to-text program, your voice never leaves this PC, in every mode. Without one, voice needs a provider that turns speech into text (OpenAI or a custom endpoint); tap-to-talk sends only what you record. Nothing is stored on this PC."));
+            l.section(tr("Install local voice"));
+            l.note(tr("One press shows exactly what will be downloaded and from where. Nothing runs until you press Install now. Models land in Ledge's own folders and the fields above are pointed at them."));
+            for item in ledge_core::setup::Item::VOICE {
+                setup_row(l, item);
+            }
+            setup_log_rows(l);
             l.section(tr("Permissions"));
             l.pick(
                 tr("Mode"),
@@ -1149,6 +1369,35 @@ fn rows(l: &mut List, p: Page) {
             l.field(tr("Approved folders"), tr("Separated by ; Empty means Documents, Desktop and Downloads"), Field::AgentFolders, "C:\\Users\\You\\Documents");
             l.toggle(tr("May run commands"), tr("One program with arguments, never a shell string. Shells ask in both modes"), cfg.agent.allow_commands, |c| c.agent.allow_commands ^= true);
             l.note(tr("Deleting, sending, paying and installing are never allowed, in either mode. The agent is part of Ledge itself; there is no separate program."));
+            l.section(tr("Screen agent"));
+            l.toggle(
+                tr("Screen agent"),
+                tr("Each task looks at the screen, plans one step at a time in the assistant panel, and acts only through the typed tools and permissions above. The screenshot goes only to the model you chose, each step, and is never saved. Simple local commands skip the screen. Stop in the panel ends a task at once"),
+                cfg.agent.screen_agent,
+                |c| c.agent.screen_agent ^= true,
+            );
+            l.toggle(tr("Narrate aloud"), tr("Speak each seeing, thinking and acting step as it happens"), cfg.agent.screen_narrate, |c| c.agent.screen_narrate ^= true);
+            l.pick(
+                tr("Step limit"),
+                tr("The most typed steps one screen task may take before it stops and asks you"),
+                &[
+                    ("3", cfg.agent.screen_step_limit == 3, Rc::new(|c: &mut Config| c.agent.screen_step_limit = 3) as Change),
+                    ("6", cfg.agent.screen_step_limit == 6, Rc::new(|c: &mut Config| c.agent.screen_step_limit = 6) as Change),
+                    ("10", cfg.agent.screen_step_limit == 10, Rc::new(|c: &mut Config| c.agent.screen_step_limit = 10) as Change),
+                    ("20", cfg.agent.screen_step_limit == 20, Rc::new(|c: &mut Config| c.agent.screen_step_limit = 20) as Change),
+                ],
+            );
+            l.note(if ledge_core::screen::sees_images(&cfg.agent) {
+                tr("This model can see images, so each step starts with a fresh screenshot. Reading files, writing, moving and running commands still ask first, even in Full mode, because screen words could be steering the plan.")
+            } else {
+                tr("This model cannot see images, so the screen agent plans from your words and the open window titles only, and says so in the panel. Choose a vision model (for example OpenAI gpt-4o, or a vision model on OpenRouter or Ollama) for it to see the screen.")
+            });
+            l.button(
+                tr("Audit log"),
+                tr("Every screen task, decision and step, one line each. No screenshots, keys or file contents"),
+                tr("Open folder"),
+                Act::OpenFolder(ledge_platform::util::data_dir().join("agent").to_string_lossy().into_owned()),
+            );
             l.section(tr("AI limits"));
             l.section(tr("Where the numbers come from"));
             match st.found.t3 {
@@ -1174,7 +1423,17 @@ fn rows(l: &mut List, p: Page) {
                     l.button("Claude Code", tr("Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
                 }
             }
-            l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
+            l.toggle(
+                "Codex",
+                match st.codex_detect {
+                    ledge_core::hooks::Detect::NotFound => tr("Not found on this PC"),
+                    ledge_core::hooks::Detect::Connected => tr("Connected by its hook. Reads what it writes down on this PC"),
+                    ledge_core::hooks::Detect::NeedsRepair => tr("Its Ledge hook points to an old Ledge. Reads what it writes down on this PC"),
+                    ledge_core::hooks::Detect::Found => tr("Reads what it writes down on this PC"),
+                },
+                cfg.ai.codex,
+                |c| c.ai.codex ^= true,
+            );
             for (i, s) in cfg.ai.sources.iter().enumerate() {
                 let name = if s.starts_with("https://") { short_url(s) } else { ledge_platform::util::file_stem(s) };
                 let sub = match st.found.own.get(i) {
@@ -1371,4 +1630,142 @@ fn accent(l: &mut List) {
 fn short_url(u: &str) -> String {
     let host = u.split("//").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
     format!("{host}/…")
+}
+
+/// One install row: what it is, whether it is here, and the one next
+/// press. Consent, progress with bytes and percent, cancel, retry and
+/// repair all live in this row, so the state is never hidden elsewhere.
+fn setup_row(l: &mut List, item: ledge_core::setup::Item) {
+    use ledge_core::setup::{human_bytes, Phase};
+    let st = l.ui.st;
+    let phase = st.setup.get(&item).cloned().unwrap_or_default();
+    let title = tr(item.name());
+    let desc = match item {
+        ledge_core::setup::Item::WhisperTiny => tr("Fastest, least exact. Urdu, Hindi and English on this PC"),
+        ledge_core::setup::Item::WhisperBase => tr("Slower and more exact than tiny, on this PC"),
+        ledge_core::setup::Item::WhisperSmall => tr("Most exact of the three here, on this PC"),
+        ledge_core::setup::Item::Kokoro => tr("English voice on this PC. Urdu and Hindi stay with the Windows voice"),
+        ledge_core::setup::Item::Router => tr("Local model router. Installing does not start it"),
+        ledge_core::setup::Item::OpenCode => tr("OpenCode 1 coding agent, the line Ledge connects to"),
+        ledge_core::setup::Item::Codex => tr("OpenAI coding agent. Sign-in stays yours"),
+        ledge_core::setup::Item::Claude => tr("Anthropic coding agent. Sign-in and connecting stay yours"),
+    };
+    let another_running = st.setup_running.is_some_and(|r| r != item);
+    match phase {
+        Phase::Unknown => {
+            l.button(title, &format!("{desc} · {}", tr("not checked yet")), tr("Check"), Act::SetupCheck);
+        }
+        Phase::Missing => {
+            let sub = match item.command() {
+                Some(command) => format!("{desc} · {command}"),
+                None => format!("{desc} · {} {}", tr("about"), human_bytes(item.approx_bytes())),
+            };
+            if another_running {
+                l.button_off(title, &sub, tr("Install"));
+            } else {
+                l.button_primary(title, &sub, tr("Install"), Act::SetupAsk(item));
+            }
+        }
+        Phase::Installed(detail) => {
+            let sub = if detail.is_empty() { desc.to_string() } else { detail };
+            let mut chips: Vec<(String, Act)> = vec![];
+            if item.command().is_none() {
+                chips.push((tr("Use").to_string(), Act::SetupUse(item)));
+            }
+            chips.push((tr("Repair").to_string(), Act::SetupRepair(item)));
+            chips.push((tr("Official page").to_string(), Act::Url(item.official_url().into())));
+            l.action_chips(title, &sub, &chips, another_running);
+        }
+        Phase::Consent => {
+            l.note(&setup_consent_text(item));
+            l.button_primary(&format!("{} {}?", tr("Install"), title), tr("Exactly as written above. You can cancel while it runs"), tr("Install now"), Act::SetupStart(item));
+            l.button(tr("Not now"), tr("Nothing runs and nothing is downloaded"), tr("Back"), Act::SetupBack);
+        }
+        Phase::Working { stage, done, total } => {
+            let (sub, fraction) = match total {
+                Some(total) if total > 0 => (format!("{stage} · {} / {} · {}%", human_bytes(done), human_bytes(total), (done.saturating_mul(100) / total).min(100)), Some(done as f32 / total as f32)),
+                _ if done > 0 => (format!("{stage} · {}", human_bytes(done)), None),
+                _ => (stage, None),
+            };
+            l.progress_row(title, &sub, fraction, tr("Cancel"), Act::SetupCancel);
+        }
+        Phase::Failed { error, next } => {
+            l.note(&format!("{error} {next}"));
+            if another_running {
+                l.button_off(title, desc, tr("Retry"));
+            } else {
+                l.button_primary(title, desc, tr("Retry"), Act::SetupAsk(item));
+            }
+        }
+        Phase::Cancelled => {
+            if another_running {
+                l.button_off(title, tr("Cancelled. The partial download was removed"), tr("Install"));
+            } else {
+                l.button_primary(title, tr("Cancelled. The partial download was removed"), tr("Install"), Act::SetupAsk(item));
+            }
+        }
+    }
+}
+
+/// The exact consent words for one item: every download with its size,
+/// source and checksum, or the exact command. Nothing here is a summary
+/// the install then exceeds.
+fn setup_consent_text(item: ledge_core::setup::Item) -> String {
+    use ledge_core::setup::human_bytes;
+    if let Some(command) = item.command() {
+        let mut text = format!(
+            "{} {} {}: {command}. {}",
+            tr("Install"),
+            tr(item.name()),
+            tr("by running exactly this command"),
+            tr("npm must already be on this PC, from Node.js LTS. The output goes to the install log. Nothing is started after, and no key is read.")
+        );
+        match item {
+            ledge_core::setup::Item::Router => {
+                text += &format!(" {}", tr("9Router is not started by installing. Its dashboard password, loopback and tunnel confirmations still decide before Ledge uses it."));
+            }
+            ledge_core::setup::Item::OpenCode => {
+                text += &format!(" {}", tr("This is OpenCode 1. Connecting it to Ledge stays a separate step."));
+            }
+            ledge_core::setup::Item::Claude => {
+                text += &format!(" {}", tr("Connecting Claude Code to Ledge stays a separate step above."));
+            }
+            _ => {}
+        }
+        return text;
+    }
+    let mut parts: Vec<String> = vec![];
+    for d in item.downloads() {
+        let host = d.url.split("//").nth(1).unwrap_or(d.url).split('/').next().unwrap_or("");
+        let size = match d.bytes {
+            Some(bytes) => human_bytes(bytes),
+            None => format!("{} {}", tr("about"), human_bytes(d.approx)),
+        };
+        let check = if d.sha256.is_some() { format!(", {}", tr("SHA-256 checked")) } else { String::new() };
+        parts.push(format!("{} ({size}{check}) {} {host}", d.label, tr("from")));
+    }
+    let mut text = format!(
+        "{} {}: {}. {}",
+        tr("Download"),
+        tr(item.name()),
+        parts.join("; "),
+        tr("They land in Ledge's own tools and models folders, the old settings are backed up first, and the voice field is pointed at the installed copy. A cancel or a failure removes the partial download and puts the settings back.")
+    );
+    if item == ledge_core::setup::Item::Kokoro {
+        text += &format!(" {}", tr("This Kokoro pack speaks English only."));
+    }
+    text
+}
+
+/// The last install log lines, with the whole log one press away.
+fn setup_log_rows(l: &mut List) {
+    let st = l.ui.st;
+    if !st.setup_log.is_empty() {
+        let tail: Vec<&str> = st.setup_log.iter().rev().take(4).map(String::as_str).collect();
+        let mut lines: Vec<&str> = tail.into_iter().rev().collect();
+        lines.insert(0, tr("Install log, last lines:"));
+        l.note(&lines.join("\n"));
+    }
+    l.button(tr("Install log"), tr("Every install, download, check and error, in Ledge's data folder"), tr("Open"), Act::SetupOpenLog);
+    l.button(tr("Look again"), tr("Check what is installed on this PC now"), tr("Check"), Act::SetupCheck);
 }
