@@ -5,7 +5,7 @@
 use crate::i18n::tr;
 
 /// One setting that search can find. `page` is the shell's page key:
-/// look, bar, home, windows, search, keys, agents, ai, feeds, alerts,
+/// look, bar, seasons, home, windows, search, keys, agents, ai, feeds, alerts,
 /// general, privacy, about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -20,7 +20,7 @@ const fn e(label: &'static str, page: &'static str, keywords: &'static str) -> E
 }
 
 /// Every page, in the order the grouped navigation shows them.
-pub const PAGES: [&str; 13] = ["look", "bar", "home", "windows", "search", "keys", "agents", "ai", "feeds", "alerts", "general", "privacy", "about"];
+pub const PAGES: [&str; 14] = ["look", "bar", "seasons", "home", "windows", "search", "keys", "agents", "ai", "feeds", "alerts", "general", "privacy", "about"];
 
 pub const CATALOGUE: &[Entry] = &[
     // General
@@ -75,6 +75,17 @@ pub const CATALOGUE: &[Entry] = &[
     e("Tray icons", "bar", "tray background icons pin pinned notification area"),
     e("Pin icons", "bar", "tray background icons pin pinned quick settings"),
     e("Hidden from the bar", "bar", "hidden apps show again"),
+    // Seasons
+    e("Season", "seasons", "season seasons spring summer autumn fall winter snow petals leaves fireflies auto weather normal"),
+    e("How much falls", "seasons", "season intensity light medium heavy snow rain amount particles"),
+    e("Where it stands", "seasons", "season desktop above windows overlay place"),
+    e("Hemisphere", "seasons", "season hemisphere north south auto date"),
+    e("Falling things", "seasons", "season particles snow petals leaves fireflies falling"),
+    e("Corner decorations", "seasons", "season corners piles snow grass flowers shells leaves"),
+    e("Bar decorations", "seasons", "season bar islands snow cap caps decoration"),
+    e("Edge tint", "seasons", "season tint edges glow colour color light"),
+    e("Snowman", "seasons", "season winter snowman corner"),
+    e("Butterfly", "seasons", "season spring butterfly"),
     // Windows & previews
     e("Preview size", "windows", "preview size small medium large card windows hover"),
     e("Hover delay", "windows", "hover delay wait preview open pointing ms"),

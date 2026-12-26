@@ -32,6 +32,13 @@ pub fn battery() -> Option<Battery> {
     })
 }
 
+/// Battery saver is on, whether or not this machine has a battery
+/// to report: the flag Windows sets is the same either way.
+pub fn battery_saver() -> bool {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s).is_ok() && s.SystemStatusFlag == 1 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Efficiency,
