@@ -153,6 +153,11 @@ pub struct AgentCfg {
     /// Local text-to-speech program (Kokoro-82M through sherpa-onnx, or Piper).
     /// Empty uses the Windows voice. Arguments may use {text} and {lang}.
     pub tts_cmd: String,
+    /// The assistant is pointed at 9Router on this PC (see `crate::router`).
+    /// Off by default; only the consent flow in Settings turns it on.
+    pub router_on: bool,
+    /// Provider settings from before 9Router, for Restore. No key in here.
+    pub router_prev: Option<crate::router::Previous>,
 }
 impl Default for AgentCfg {
     fn default() -> Self {
@@ -179,6 +184,8 @@ impl Default for AgentCfg {
             speak_replies: false,
             stt_cmd: String::new(),
             tts_cmd: String::new(),
+            router_on: false,
+            router_prev: None,
         }
     }
 }

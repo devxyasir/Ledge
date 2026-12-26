@@ -122,6 +122,7 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub agent: AgentCfg,
+    pub clock: ClockCfg,
 }
 
 /// How a new version is installed.
@@ -156,6 +157,22 @@ pub struct General {
     pub updates: bool,
     /// Notify and install on click, install when idle, or off.
     pub update_mode: UpdateMode,
+}
+
+/// The clock island and calendar card (design 4.8).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockCfg {
+    /// Show the date beside the time on the bar.
+    pub show_date: bool,
+    /// Show seconds on the bar clock.
+    pub show_seconds: bool,
+    /// World clock cities, each `Name|UTC+04:00` (see crate::clock).
+    pub world: Vec<String>,
+    /// Stopwatch row on the calendar card.
+    pub stopwatch: bool,
+    /// Notifications summary on the calendar card.
+    pub notifications: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -286,6 +303,11 @@ impl Default for General {
         }
     }
 }
+impl Default for ClockCfg {
+    fn default() -> Self {
+        Self { show_date: true, show_seconds: false, world: vec!["Dubai|UTC+04:00".into(), "London|UTC+00:00".into()], stopwatch: true, notifications: true }
+    }
+}
 impl Default for Look {
     fn default() -> Self {
         Self {
@@ -365,6 +387,65 @@ impl Ai {
         }
     }
 }
+/// Old clock keys move to their new homes without losing the user's choice.
+/// Old forms seen in the wild: `[general] clock_24h = true`, `clock_format =
+/// "24h"`, `show_date`, `show_seconds`, `world_cities = [...]`, the same keys
+/// under `[home]`, and `focus = 25` for the focus length. A new key, when
+/// present, always wins over an old one.
+pub fn migrate_clock(t: &toml::Table, c: &mut Config) {
+    let get = |sec: &str, key: &str| t.get(sec).and_then(|v| v.as_table()).and_then(|v| v.get(key));
+    let has_new = |key: &str| get("clock", key).is_some();
+    // 12h/24h: general.clock is the new home; clock_24h / clock_format are old.
+    if get("general", "clock").is_none() {
+        for sec in ["general", "home", "clock"] {
+            if let Some(v) = get(sec, "clock_24h").and_then(|v| v.as_bool()) {
+                c.general.clock = if v { Clock::H24 } else { Clock::H12 };
+            }
+            if let Some(v) = get(sec, "clock_format").and_then(|v| v.as_str()) {
+                c.general.clock = match v {
+                    "24h" | "24" | "h24" => Clock::H24,
+                    "12h" | "12" | "h12" => Clock::H12,
+                    _ => Clock::Auto,
+                };
+            }
+            if let Some(v) = get(sec, "hour24").and_then(|v| v.as_bool()) {
+                c.general.clock = if v { Clock::H24 } else { Clock::H12 };
+            }
+        }
+    }
+    for (key, slot) in [("show_date", &mut c.clock.show_date), ("show_seconds", &mut c.clock.show_seconds)] {
+        if !has_new(key) {
+            for sec in ["general", "home"] {
+                if let Some(v) = get(sec, key).and_then(|v| v.as_bool()) {
+                    *slot = v;
+                }
+            }
+        }
+    }
+    if !has_new("world") {
+        for sec in ["general", "home", "clock"] {
+            for key in ["world_cities", "world_clock", "cities"] {
+                if let Some(v) = get(sec, key).and_then(|v| v.as_array()) {
+                    let list: Vec<String> = v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                    if !list.is_empty() {
+                        c.clock.world = list;
+                    }
+                }
+            }
+        }
+    }
+    if get("home", "focus_minutes").is_none() {
+        if let Some(v) = get("home", "focus").and_then(|v| v.as_integer()) {
+            c.home.focus_minutes = v;
+        }
+    }
+    if get("general", "week_starts_monday").is_none() {
+        if let Some(v) = get("general", "week_start").and_then(|v| v.as_str()) {
+            c.general.week_starts_monday = !v.eq_ignore_ascii_case("sunday");
+        }
+    }
+}
+
 impl Config {
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
@@ -397,7 +478,9 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             agent: section(&t, "agent"),
+            clock: section(&t, "clock"),
         };
+        migrate_clock(&t, &mut c);
         c.repair();
         c
     }
@@ -416,6 +499,7 @@ impl Config {
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
         self.agent.repair();
+        self.clock.world = crate::clock::parse_cities(&self.clock.world).iter().map(crate::clock::format_city).collect();
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -464,6 +548,25 @@ mod tests {
         let copy = p.with_extension("broken.toml");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
         let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
+    }
+    #[test]
+    fn old_clock_keys_migrate_without_losing_the_choice() {
+        // Oldest form: booleans under [general].
+        let c = Config::parse("[general]\nclock_24h = false\nshow_date = false\nshow_seconds = true\n");
+        assert_eq!((c.general.clock, c.clock.show_date, c.clock.show_seconds), (Clock::H12, false, true));
+        // clock_format + world_cities under [home], focus length as `focus`.
+        let c = Config::parse("[home]\nclock_format = \"24h\"\nworld_cities = [\"Karachi\", \"Dubai +4\"]\nfocus = 45\n");
+        assert_eq!(c.general.clock, Clock::H24);
+        assert_eq!(c.clock.world, vec!["Karachi|UTC+05:00".to_string(), "Dubai|UTC+04:00".to_string()]);
+        assert_eq!(c.home.focus_minutes, 45);
+        // week_start word form.
+        assert!(!Config::parse("[general]\nweek_start = \"sunday\"\n").general.week_starts_monday);
+        // New keys win over old ones.
+        let c = Config::parse("[general]\nclock = \"h12\"\nclock_24h = true\n[clock]\nshow_date = true\n");
+        assert_eq!((c.general.clock, c.clock.show_date), (Clock::H12, true));
+        // Nothing old: defaults stand.
+        let c = Config::parse("");
+        assert_eq!((c.general.clock, c.clock.show_date, c.clock.world.len()), (Clock::Auto, true, 2));
     }
     #[test]
     fn values_are_clamped() {

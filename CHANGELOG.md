@@ -3,6 +3,18 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.6.0
+
+### New
+
+- Coding agents: OpenCode and Antigravity Connect and Disconnect with diff preview, backup and remove-only-ours. Claude Code unchanged.
+- 9Router full flow: detect, version check, consent, model list, config diff, apply and restore. Off by default.
+- Browser profiles: Chrome, Edge and Brave profile name and picture on preview cards, Alt+Tab and the bar icon badge.
+- Settings search, grouped pages and a live bar preview.
+- Calendar card from the clock: month view, events, timer, stopwatch, world clock, focus and notifications summary. Old clock configs migrate.
+- Recent files grouped Today, Yesterday and Earlier.
+- Signing: once a minisign public key is embedded, the updater rejects unsigned or wrongly signed releases. Steps in docs/SIGNING.md.
+
 ## 0.5.1
 
 ### Fixed
