@@ -33,6 +33,11 @@ pub const PRESETS: &[(&str, i64)] = &[
     ("Beijing", 480),
 ];
 
+/// How many extra time zones the calendar card shows. The parser
+/// accepts more, so a hand-written list loses nothing; the card and
+/// the settings copy both stop at two.
+pub const MAX_SHOWN: usize = 2;
+
 pub fn preset(name: &str) -> Option<City> {
     PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(n, o)| City { name: n.to_string(), offset: *o })
 }
@@ -118,6 +123,12 @@ mod tests {
         assert_eq!(format_city(&parse_city("Karachi").unwrap()), "Karachi|UTC+05:00");
         let v = parse_cities(&["Dubai, London".into(), "Dubai".into(), "Tokyo".into()]);
         assert_eq!(v.len(), 3);
+    }
+    #[test]
+    fn more_zones_parse_than_the_card_shows() {
+        let v = parse_cities(&["Dubai, London, Tokyo, Karachi".into()]);
+        assert_eq!(v.len(), 4, "the parser keeps them all");
+        assert_eq!(v.iter().take(MAX_SHOWN).count(), 2, "the card shows two");
     }
     #[test]
     fn city_time_crosses_midnight() {
