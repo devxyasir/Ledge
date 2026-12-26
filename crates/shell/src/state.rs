@@ -235,6 +235,10 @@ pub enum Act {
     SetupOpenLog,
     SettingsSearchClear,
     AgentApprove(bool),
+    /// A quick-action suggestion chip: sends this exact prompt.
+    AgentQuick(String),
+    /// Re-read agent detection and usage from local files now.
+    LimitsRefresh,
     AgentClear,
     /// The screen agent's kill switch: stop the task now.
     AgentStop,
@@ -621,6 +625,11 @@ pub struct State {
     /// never executed); `None` is not detected.
     pub opencode_info: Option<ledge_core::router::OpenCodeInfo>,
     pub antigravity_detect: ledge_core::hooks::Detect,
+    /// When agent detection/usage was last read (unix seconds, 0 never),
+    /// and per-agent detail from that reading: version and where found.
+    /// Only real local data; missing stays missing.
+    pub limits_checked: i64,
+    pub agent_detail: std::collections::BTreeMap<&'static str, String>,
     /// (tool id, connecting, diff text) waiting for the user's second click.
     pub hook_preview: Option<(&'static str, bool, String)>,
     pub autostart: bool,
@@ -631,6 +640,11 @@ pub struct State {
     pub agent_pending: Option<ledge_core::agent::ToolCall>,
     /// What the assistant is doing, in plain words.
     pub agent_status: String,
+    /// Presence: ready, listening, thinking, working, waiting, done.
+    pub agent_presence: ledge_core::presence::Presence,
+    /// Typing reveal of the newest reply: chat index and when it began.
+    /// The full text is already in chat; only the showing streams.
+    pub agent_reveal: Option<(usize, Instant)>,
     /// The screen agent's current (or last) task and its narrated plan.
     pub screen_run: Option<ledge_core::screen::ScreenRun>,
     /// Which screen task answers belong to; stopping bumps it, so a
@@ -797,12 +811,16 @@ impl State {
             opencode_detect: Default::default(),
             opencode_info: None,
             antigravity_detect: Default::default(),
+            limits_checked: 0,
+            agent_detail: Default::default(),
             hook_preview: None,
             autostart: false,
             chat: vec![],
             agent_busy: false,
             agent_pending: None,
             agent_status: String::new(),
+            agent_presence: Default::default(),
+            agent_reveal: None,
             screen_run: None,
             screen_gen: 0,
             agent_key_saved: false,

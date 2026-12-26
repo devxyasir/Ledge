@@ -88,6 +88,31 @@ fn whisper_program() -> Option<PathBuf> {
 fn sherpa_program() -> Option<PathBuf> {
     find_program(&tools_dir().join("sherpa-onnx"), "sherpa-onnx-offline-tts.exe", 4)
 }
+/// Ledge's own portable runtimes, used when winget is missing. They are
+/// added to PATH only for programs Ledge starts; the system PATH and
+/// the user's own terminals are never changed.
+pub fn runtime_dir(item: Item) -> PathBuf {
+    tools_dir().join(match item {
+        Item::Node => "node",
+        _ => "python",
+    })
+}
+pub fn runtime_program(item: Item) -> Option<PathBuf> {
+    let name = match item {
+        Item::Node => "node.exe",
+        _ => "python.exe",
+    };
+    find_program(&runtime_dir(item), name, 3)
+}
+/// PATH for a child Ledge starts: portable runtimes first, then the
+/// inherited PATH unchanged.
+pub fn child_path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = [Item::Node, Item::Python].iter().filter_map(|i| runtime_program(*i)).filter_map(|p| p.parent().map(|d| d.to_path_buf())).collect();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
 fn kokoro_ready(dir: &Path) -> bool {
     ["model.onnx", "voices.bin", "tokens.txt"].iter().all(|f| std::fs::metadata(dir.join(f)).map(|m| m.len() > 0).unwrap_or(false)) && dir.join("espeak-ng-data").is_dir()
 }
@@ -101,7 +126,8 @@ fn folder(var: &str, rest: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(var).unwrap_or_default()).join(rest)
 }
 pub(crate) fn find_on_path(names: &[&str]) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = [Item::Node, Item::Python].iter().filter_map(|i| runtime_program(*i)).filter_map(|p| p.parent().map(|d| d.to_path_buf())).collect();
+    dirs.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
     dirs.push(folder("APPDATA", "npm"));
     dirs.push(folder("USERPROFILE", r".local\bin"));
     dirs.push(folder("USERPROFILE", r"scoop\shims"));
@@ -148,7 +174,7 @@ pub fn detect(item: Item, router: Option<&os::router::Found>, router_checked: bo
             _ if router_checked => Phase::Missing,
             _ => Phase::Unknown,
         },
-        Item::OpenCode | Item::Codex | Item::Claude => match find_on_path(item.programs()) {
+        Item::OpenCode | Item::Codex | Item::Claude | Item::Node | Item::Python => match runtime_program(item).or_else(|| find_on_path(item.programs())) {
             Some(program) => {
                 let version = package_version(item).map(|v| format!(" · {} {v}", tr("version"))).unwrap_or_default();
                 Phase::Installed(format!("{}{version}", program.display()))
@@ -203,6 +229,7 @@ fn run_cancellable(link: &Link, item: Item, program: &Path, args: &[String], can
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env("PATH", child_path())
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(|e| Fail::new(format!("{} {} ({e}).", tr("The program could not be started:"), program.display()), tr("Check the install log, then retry.")))?;
@@ -291,6 +318,8 @@ fn already_valid(download: &Download) -> bool {
         Kind::WhisperRuntime => whisper_program().is_some(),
         Kind::SherpaRuntime => sherpa_program().is_some(),
         Kind::KokoroModel => kokoro_ready(&kokoro_dir()),
+        Kind::NodeRuntime => runtime_program(Item::Node).is_some(),
+        Kind::PythonRuntime => runtime_program(Item::Python).is_some(),
     }
 }
 
@@ -413,7 +442,7 @@ fn install_voice_inner(link: &Link, item: Item, cancel: &AtomicBool, staging: &P
                 link.send(Msg::SetupProgress(item, tr("Putting the model in place").into(), got, Some(got)));
                 move_into_place(&part, &model_path(item))?;
             }
-            Kind::WhisperRuntime | Kind::SherpaRuntime | Kind::KokoroModel => {
+            Kind::WhisperRuntime | Kind::SherpaRuntime | Kind::KokoroModel | Kind::NodeRuntime | Kind::PythonRuntime => {
                 let into = staging.join("extract");
                 let _ = remove_any(&into);
                 link.send(Msg::SetupProgress(item, format!("{} {}", tr("Unpacking"), download.label), got, Some(got)));
@@ -469,6 +498,11 @@ fn find_model_dir(root: &Path, depth: u32) -> Option<PathBuf> {
 
 fn npm_program() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![folder("APPDATA", r"npm\npm.cmd"), folder("ProgramFiles", r"nodejs\npm.cmd")];
+    if let Some(node) = runtime_program(Item::Node) {
+        if let Some(dir) = node.parent() {
+            candidates.insert(0, dir.join("npm.cmd"));
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             candidates.push(dir.join("npm.cmd"));
@@ -482,7 +516,10 @@ fn install_tool(link: &Link, item: Item, cancel: &AtomicBool) -> Done {
     let command = item.command().unwrap_or_default();
     let package = item.package().unwrap_or_default();
     let Some(npm) = npm_program() else {
-        return Err(Fail::new(tr("npm was not found on this PC, so nothing was installed.").into(), tr("Install Node.js LTS from nodejs.org, reopen Ledge, then retry.")));
+        return Err(Fail::new(
+            tr("npm was not found on this PC, so nothing was installed.").into(),
+            tr("Install Node.js LTS above in Settings, then retry. Ledge can do it with winget or a portable copy."),
+        ));
     };
     log(link, &format!("{}: running {command} (npm at {})", item.id(), npm.display()));
     link.send(Msg::SetupProgress(item, format!("{} {command}", tr("Running")), 0, None));
@@ -506,11 +543,87 @@ fn install_tool(link: &Link, item: Item, cancel: &AtomicBool) -> Done {
     }
 }
 
+/// Node.js / Python: winget first when it is here, portable official
+/// zip into Ledge's tools folder when it is not or winget fails.
+/// Either way the version is read back by running --version once,
+/// with a timeout, and a failure leaves nothing half-installed.
+fn install_runtime(link: &Link, item: Item, cancel: &AtomicBool) -> Done {
+    let verify = |link: &Link| -> Option<String> {
+        let program = runtime_program(item).or_else(|| find_on_path(item.programs()))?;
+        let lines = run_cancellable(link, item, &program, &["--version".into()], cancel, Duration::from_secs(30), tr("Checking the version")).ok()?;
+        ledge_core::setup::runtime_version(&lines.join(" ")).map(|v| format!("{} · {} {v}", program.display(), tr("version")))
+    };
+    if let Some(winget) = find_on_path(&["winget.exe"]) {
+        let id = item.winget_id().unwrap_or_default();
+        log(link, &format!("{}: running winget install --id {id} -e", item.id()));
+        link.send(Msg::SetupProgress(item, format!("{} winget install --id {id}", tr("Running")), 0, None));
+        let args: Vec<String> = ["install", "--id", id, "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements"].iter().map(|a| a.to_string()).collect();
+        match run_cancellable(link, item, &winget, &args, cancel, Duration::from_secs(20 * 60), tr("Installing")) {
+            Ok(_) => {
+                if let Some(detail) = verify(link) {
+                    log(link, &format!("{}: installed by winget, {detail}", item.id()));
+                    return Ok(Outcome { detail, command: None });
+                }
+                log(link, &format!("{}: winget finished but the program was not found; trying the portable copy", item.id()));
+            }
+            Err(f) if f.cancelled => return Err(f),
+            Err(f) => log(link, &format!("{}: winget failed ({}); trying the portable copy", item.id(), f.error)),
+        }
+    } else {
+        log(link, &format!("{}: winget not found; using the portable copy", item.id()));
+    }
+    // Portable fallback: same staging, progress and cleanup as voice.
+    let staging = tools_dir().join(format!(".staging-{}-{}", item.id(), std::process::id()));
+    let _ = remove_any(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| Fail::new(format!("{} ({e}).", staging.display()), tr("Check free disk space, then retry.")))?;
+    let out = (|| -> Done {
+        let download = item.downloads()[0];
+        let part = staging.join("runtime.zip.part");
+        log(link, &format!("{}: downloading {} from {}", item.id(), download.label, download.url));
+        let stage = format!("{} {}", tr("Downloading"), download.label);
+        let mut last_sent = 0u64;
+        let got = os::web::download_to_file(download.url, &part, cancel, Duration::from_secs(30 * 60), |done, total| {
+            if done - last_sent >= 1_000_000 || total.is_some_and(|t| done >= t) {
+                last_sent = done;
+                link.send(Msg::SetupProgress(item, stage.clone(), done, total.or(Some(download.approx))));
+            }
+        });
+        match got {
+            Ok(n) => log(link, &format!("{}: {} downloaded, {}", item.id(), download.label, human_bytes(n))),
+            Err(os::web::DownloadError::Cancelled) => return Err(Fail::cancelled()),
+            Err(os::web::DownloadError::Failed(why)) => return Err(Fail::new(why, tr("Check the connection, then retry. Nothing was changed."))),
+        }
+        let into = staging.join("extract");
+        link.send(Msg::SetupProgress(item, format!("{} {}", tr("Unpacking"), download.label), 0, None));
+        extract(link, item, &part, &into, cancel)?;
+        let name = match item {
+            Item::Node => "node.exe",
+            _ => "python.exe",
+        };
+        if find_program(&into, name, 3).is_none() {
+            return Err(Fail::new(format!("{} {name}, {}.", tr("The archive held no"), tr("so nothing was installed")), tr("Retry, or get it from the official page.")));
+        }
+        move_into_place(&into, &runtime_dir(item))?;
+        match verify(link) {
+            Some(detail) => Ok(Outcome { detail: format!("{} · {detail}", tr("Portable, in Ledge's folder")), command: None }),
+            None => Err(Fail::new(tr("The files landed but the program did not answer --version.").into(), tr("Press Repair to fetch it again, and check the install log."))),
+        }
+    })();
+    let _ = remove_any(&staging);
+    out
+}
+
 pub fn install(link: &Link, item: Item, cancel: Arc<AtomicBool>) {
     let link = link.clone();
     thread("setup-install", move || {
         log(&link, &format!("{}: install started", item.id()));
-        let out = if item.command().is_some() { install_tool(&link, item, &cancel) } else { install_voice(&link, item, &cancel) };
+        let out = if item.is_runtime() {
+            install_runtime(&link, item, &cancel)
+        } else if item.command().is_some() {
+            install_tool(&link, item, &cancel)
+        } else {
+            install_voice(&link, item, &cancel)
+        };
         match &out {
             Ok(outcome) => log(&link, &format!("{}: done, {}", item.id(), outcome.detail)),
             Err(fail) if fail.cancelled => log(&link, &format!("{}: cancelled, partial work removed", item.id())),
@@ -529,7 +642,7 @@ impl App {
     /// Look again at everything, without disturbing a consent row, a
     /// running install, or a failure the user has not retried yet.
     pub fn setup_refresh(&mut self) {
-        for item in Item::VOICE.iter().chain(Item::TOOLS.iter()).copied() {
+        for item in Item::VOICE.iter().chain(Item::TOOLS.iter()).chain(Item::RUNTIMES.iter()).copied() {
             let now = self.setup_phase(item);
             if matches!(now, Phase::Unknown | Phase::Missing | Phase::Installed(_)) {
                 let found = self.st.router.found.clone();
