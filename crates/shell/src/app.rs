@@ -90,6 +90,10 @@ pub enum Tick {
     /// The season looks at the date, the weather and the hour again.
     /// Five minutes apart while a season stands; never in Normal.
     Seasons,
+    /// Seasons cursor touch: read the pointer without capturing
+    /// clicks; cut winter snow, bend spring grass, scatter autumn
+    /// leaves. Only while such a season runs; sleeps otherwise.
+    SnowTrail,
 }
 
 /// Change stamps for the two agent sources: T3 Code's database and the
@@ -248,6 +252,7 @@ pub struct App {
     /// there), the last line written to seasons.log, and whether the
     /// battery saver is on.
     season_since: Option<(ledge_core::seasons::Season, Instant)>,
+    snow_last: Option<(i32, i32, Instant)>,
     season_logged: String,
     saver: bool,
     quit: bool,
@@ -338,6 +343,7 @@ impl App {
             taking: None,
             reveal: false,
             season_since: None,
+            snow_last: None,
             season_logged: String::new(),
             saver: power::battery_saver(),
             apps_at: None,
@@ -612,6 +618,7 @@ impl App {
                 self.after(Tick::Look, 2000);
             }
             Tick::Seasons => self.sync_seasons(true),
+            Tick::SnowTrail => self.snow_trail(),
             Tick::Cover => taskbar::cover(),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
@@ -1693,9 +1700,10 @@ impl App {
                 }
             }
         }
+        self.st.season_growth = sz::pile_scale(elapsed, cfg.intensity);
         let per = match (found.season, cfg.particles, self.screens.first()) {
-            (Some(_), true, Some(s)) => sz::total(sz::counts_for(cfg.intensity, s.m.w, s.m.h)),
-            (Some(_), true, None) => sz::total(sz::counts_for(cfg.intensity, 1920, 1080)),
+            (Some(_), true, Some(s)) => sz::total(sz::counts_for_quality(cfg.intensity, cfg.quality, s.m.w, s.m.h)),
+            (Some(_), true, None) => sz::total(sz::counts_for_quality(cfg.intensity, cfg.quality, 1920, 1080)),
             _ => 0,
         };
         let screens = self.screens.len();
@@ -1716,11 +1724,31 @@ impl App {
         } else {
             self.cancel(Tick::Seasons);
         }
+        // The cursor touch lives only in a running Winter, Spring
+        // or Autumn (summer sand does not answer the cursor).
+        if matches!(found.season, Some(sz::Season::Winter | sz::Season::Spring | sz::Season::Autumn)) && runs.contains(&sz::RunState::Run) {
+            if !self.waiting(Tick::SnowTrail) {
+                self.after(Tick::SnowTrail, 110);
+            }
+        } else {
+            self.cancel(Tick::SnowTrail);
+            self.snow_last = None;
+            if found.season != Some(sz::Season::Winter) {
+                self.st.cap_snow.clear();
+            }
+        }
         // One line in seasons.log whenever the standing season, its
         // shape or its counts change: start, stop, pause, resume.
         let line = format!(
-            "season={:?} mode={:?} where={:?} intensity={:?} runs={runs:?} particles_per_screen={per} pool_cap={} estimated_bytes={} screens={screens}",
-            found.season, cfg.mode, cfg.place, cfg.intensity, counts.1, counts.2
+            "season={:?} mode={:?} where={:?} intensity={:?} quality={:?} sprite_variants={} runs={runs:?} particles_per_screen={per} pool_cap={} estimated_bytes={} screens={screens}",
+            found.season,
+            cfg.mode,
+            cfg.place,
+            cfg.intensity,
+            cfg.quality,
+            cfg.quality.sprite_variants(),
+            counts.1,
+            counts.2
         );
         if line != self.season_logged {
             let first = self.season_logged.is_empty();
@@ -1741,6 +1769,109 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Seasons cursor touch. The pointer is read, never captured:
+    /// the overlay stays click-through and this only looks. Far
+    /// from the corners it costs one position read a few times a
+    /// second; in snow, grass or leaves it acts at a gentle rate,
+    /// and stops being scheduled outside a running touch season.
+    fn snow_trail(&mut self) {
+        use ledge_core::seasons as sz;
+        if !matches!(self.st.season, Some(sz::Season::Winter | sz::Season::Spring | sz::Season::Autumn)) {
+            self.snow_last = None;
+            return;
+        }
+        let winter = self.st.season == Some(sz::Season::Winter);
+        let cfg = self.st.cfg.seasons;
+        let now = Instant::now();
+        let (px, py) = self.pointer();
+        let (last, dt) = match self.snow_last {
+            Some((lx, ly, at)) => (Some((lx, ly)), at.elapsed().as_secs_f32().clamp(0.0, 0.5)),
+            None => (None, 0.0),
+        };
+        self.snow_last = Some((px, py, now));
+        let moved = last.is_some_and(|(lx, ly)| (px - lx).abs() + (py - ly).abs() >= 2);
+        let gfx = self.gfx.clone();
+        let mut busy = false;
+        let mut cap_changed = false;
+        // Refill island caps; repaint only while a gap is open.
+        if dt > 0.0 {
+            for (_, _, field) in &mut self.st.cap_snow {
+                if field.open() {
+                    field.refill(dt, 0.07);
+                    cap_changed = true;
+                    busy = busy || field.open();
+                }
+            }
+            self.st.cap_snow.retain(|(_, _, f)| f.open());
+        }
+        for screen in &mut self.screens {
+            if dt > 0.0 && winter && screen.seasons.refill(dt, cfg.quality) {
+                busy = true;
+            }
+            if screen.seasons.touch_busy() {
+                busy = true;
+            }
+            if !moved || util::monitor_at(px, py) != screen.m.id {
+                continue;
+            }
+            let (x, y) = screen.point(px - screen.m.x, py - screen.m.y);
+            let seed = (px as u32).wrapping_mul(0x9E37) ^ (py as u32).wrapping_mul(0x85EB) ^ (now.elapsed().as_nanos() as u32);
+            // Corner drifts, grass and leaf piles.
+            if cfg.piles && winter {
+                let clumps = screen.seasons.cut_drift(&gfx, x, y, screen.ctx.w, cfg.quality, seed);
+                if !clumps.is_empty() {
+                    screen.seasons.throw_clumps(&gfx, &clumps, screen.ctx.h - 3.0);
+                    busy = true;
+                }
+            }
+            if cfg.piles && !winter && screen.seasons.touch_corner(&gfx, x, y, cfg.quality, seed) {
+                busy = true;
+            }
+            // Island caps: the cursor in an island's top strip.
+            if cfg.caps && winter {
+                let hit = screen
+                    .bar
+                    .iter()
+                    .find(|(_, surf)| {
+                        let r = surf.rect;
+                        x >= r.x && x <= r.right() && y >= r.y - 2.0 && y <= r.y + 13.0
+                    })
+                    .map(|(island, surf)| (*island, surf.rect));
+                if let Some((island, r)) = hit {
+                    let name = format!("{island:?}");
+                    let pos = self.st.cap_snow.iter().position(|(m, n, _)| *m == screen.m.id && *n == name);
+                    let idx = match pos {
+                        Some(i) => i,
+                        None => {
+                            self.st.cap_snow.push((screen.m.id, name, sz::SnowField::new(96)));
+                            self.st.cap_snow.len() - 1
+                        }
+                    };
+                    let taken = self.st.cap_snow[idx].2.cut((x - r.x) / r.w.max(1.0), 30.0 / r.w.max(1.0), 0.85);
+                    if taken > 0.02 {
+                        cap_changed = true;
+                        busy = true;
+                        let mut clumps = sz::clumps_for(taken, x, r.y + 6.0, seed ^ 0xCA9, cfg.quality);
+                        clumps.extend(sz::crumble_for(taken, x, r.y + 6.0, seed ^ 0xC12, cfg.quality));
+                        screen.seasons.throw_clumps(&gfx, &clumps, (r.bottom() + 120.0).min(screen.ctx.h - 3.0));
+                    }
+                }
+            }
+        }
+        if cap_changed {
+            self.dirty |= topic::SEASON;
+        }
+        // Near a corner or still settling: look again soon. Else rest.
+        let near_snow = self.screens.iter().any(|s| {
+            if util::monitor_at(px, py) != s.m.id {
+                return false;
+            }
+            let (_, y) = s.point(px - s.m.x, py - s.m.y);
+            y > s.ctx.h - 190.0 || y < 70.0 || y > s.ctx.h - 70.0
+        });
+        self.after(Tick::SnowTrail, if busy || near_snow { 42 } else { 140 });
     }
 
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
