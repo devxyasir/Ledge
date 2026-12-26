@@ -433,6 +433,8 @@ impl App {
                 self.dirty |= topic::VIEW | topic::EDIT;
             }
             Act::AgentApprove(yes) => self.agent_approve(yes),
+            Act::AgentQuick(prompt) => self.agent_send(prompt),
+            Act::LimitsRefresh => self.limits_refresh(),
             Act::AgentStop => self.agent_stop(),
             Act::AgentClear => {
                 self.agent_stop();

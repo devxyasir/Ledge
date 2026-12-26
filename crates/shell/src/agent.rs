@@ -7,10 +7,18 @@ use crate::views::topic;
 use ledge_core::agent::{decide, wake_command, Decision, Reply, ToolCall, Voice, VoiceTest};
 use ledge_core::edit::TextBox;
 use ledge_core::i18n::tr;
+use ledge_core::presence::Presence;
 use ledge_core::screen::{done_text, screen_decide, Phase, ScreenRun};
 use ledge_platform::{creds, mic, util, wins};
 
 impl App {
+    /// Re-read coding-agent detection and usage from local files, and
+    /// stamp when. Read-only; nothing is executed to look.
+    pub fn limits_refresh(&mut self) {
+        crate::install::refresh_detect(&mut self.st);
+        self.setup_refresh();
+        self.dirty |= topic::VIEW;
+    }
     pub fn agent_send(&mut self, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() || self.st.agent_busy {
@@ -41,20 +49,38 @@ impl App {
         }
         self.st.chat.push((true, text));
         self.st.agent_busy = true;
+        self.st.agent_presence = Presence::Thinking;
         self.st.agent_status = if self.st.cfg.agent.provider.is_cli() { format!("{} {}…", tr("Asking"), self.st.cfg.agent.provider.label()) } else { tr("Thinking…").into() };
         self.dirty |= topic::AGENT;
-        jobs::agent_chat(&self.link, self.st.cfg.agent.clone(), self.st.chat.clone());
+        // Long chats travel as a memory summary (stated facts + recent
+        // turns, secrets dropped) plus the last turns verbatim, so the
+        // assistant remembers without resending everything.
+        let history = if self.st.chat.len() > 8 {
+            let summary = ledge_core::presence::summarize_memory(&self.st.chat, ledge_core::presence::DEFAULT_MEMORY_CHARS);
+            let mut h = vec![(false, format!("Context from earlier in this conversation:\n{summary}"))];
+            h.extend(self.st.chat.iter().rev().take(4).rev().cloned());
+            h
+        } else {
+            self.st.chat.clone()
+        };
+        jobs::agent_chat(&self.link, self.st.cfg.agent.clone(), history);
     }
 
     pub fn agent_reply(&mut self, out: Result<Reply, String>) {
         self.st.agent_busy = false;
         self.st.agent_status.clear();
+        self.st.agent_presence = if out.is_err() { Presence::Failed } else { Presence::Done };
         match out {
             Err(e) => self.st.chat.push((false, e)),
             Ok(reply) => {
                 if !reply.text.is_empty() {
                     crate::jobs::speak(&self.st.cfg.agent, reply.text.clone());
                     self.st.chat.push((false, reply.text));
+                    // Show it typing, word by word; the full text is
+                    // already stored, so nothing is lost if the panel
+                    // closes mid-reveal.
+                    self.st.agent_reveal = Some((self.st.chat.len() - 1, std::time::Instant::now()));
+                    self.after(crate::app::Tick::Typing, 50);
                 }
                 if let Some(call) = reply.call {
                     match decide(&self.st.cfg.agent, &call) {
@@ -63,6 +89,7 @@ impl App {
                             self.st.chat.push((false, done));
                         }
                         Decision::Ask => {
+                            self.st.agent_presence = Presence::WaitingApproval;
                             self.st.agent_pending = Some(call);
                             self.open(What::Agent, None, None);
                         }
@@ -488,6 +515,8 @@ impl App {
             return;
         }
         if cfg.voice == Voice::PushToTalk {
+            self.st.agent_presence = Presence::Listening;
+            self.dirty |= topic::AGENT;
             self.sync_mic();
             if let Some(m) = &self.mic {
                 m.send(mic::Cmd::Record);
