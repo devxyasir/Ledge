@@ -82,12 +82,21 @@ pub fn draw(ui: &mut Ui) {
             t.cut_right(6.0);
         }
         ui.text(ledge_core::tasks::window_label(&win.title, &st.app_name(&id)), t, 12.5, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
-        let shot = rect(r.x + 7.0, r.y + 30.0, r.w - 14.0, r.h - 37.0);
+        // A minimised window shows its last frame like any other
+        // picture, with a label row under it (the picture is drawn
+        // over everything painted, so the label cannot sit on it) so
+        // the still frame is not mistaken for a live one.
+        let label = ledge_core::preview::label(win.minimized, false, true);
+        let room = if label == ledge_core::preview::Label::None { 0.0 } else { 24.0 };
+        let shot = rect(r.x + 7.0, r.y + 30.0, r.w - 14.0, r.h - 37.0 - room);
         ui.p.fill(shot, 11.0, c.card);
-        if win.minimized {
-            ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
-        } else {
-            ui.out.thumbs.push((*hwnd, shot));
+        ui.out.thumbs.push((*hwnd, shot));
+        if label == ledge_core::preview::Label::Minimised {
+            let text = tr("Minimised");
+            let wdt = ui.p.measure(text, 10.5, 600) + 16.0;
+            let pill = rect(r.x + 7.0, r.bottom() - 25.0, wdt, 18.0);
+            ui.p.fill(pill, 9.0, c.card);
+            ui.center(text, pill, 10.5, 600, c.dim);
         }
     }
 }

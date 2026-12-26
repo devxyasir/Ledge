@@ -372,7 +372,7 @@ const AGENT_HEAD: f32 = 28.0;
 const AGENT_ROW: f32 = 58.0;
 fn agent_rows(st: &State) -> Vec<AgentRow<'_>> {
     let now = utc(st);
-    [("claude", "Claude Code", st.claude_detect), ("codex", "Codex", st.codex_detect), ("opencode", "OpenCode", st.opencode_detect)]
+    [("claude", "Claude Code", st.claude_detect), ("codex", "Codex", st.codex_detect), ("opencode", "OpenCode", st.opencode_detect), ("antigravity", "Antigravity", st.antigravity_detect)]
         .into_iter()
         .map(|(id, name, detect)| {
             let mut live: Vec<Phase> = st.agents.iter().flatten().filter(|a| a.source == id).map(|a| a.phase_now(now)).filter(|p| *p != Phase::Idle).collect();
@@ -390,7 +390,7 @@ fn agent_rows(st: &State) -> Vec<AgentRow<'_>> {
         .collect()
 }
 fn agents_height() -> f32 {
-    AGENT_HEAD + 3.0 * AGENT_ROW + 10.0
+    AGENT_HEAD + 4.0 * AGENT_ROW + 34.0
 }
 /// The whole scrolled part: agent rows, then plan cards, or the guide
 /// when no plan numbers have arrived yet.
@@ -430,6 +430,12 @@ fn agent_card(st: &State, row: &AgentRow) -> String {
     let stat = row.stat;
     let mut lines = vec![format!("{} · {}", row.name, agent_state(row))];
     lines.push(format!("{}: {}", tr("State"), agent_state(row)));
+    if let Some(detail) = st.agent_detail.get(row.id) {
+        lines.push(format!("{}: {detail}", tr("Found")));
+    }
+    if st.limits_checked > 0 {
+        lines.push(format!("{}: {}", tr("Last checked"), ago(now, st.limits_checked)));
+    }
     let reporting = row.live.len();
     let on_pc = stat.and_then(|s| s.sessions);
     let sessions = match (reporting, on_pc) {
@@ -881,21 +887,24 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool) {
         h.cut_right(used + 6.0);
     }
     ui.text(ledge_core::tasks::window_label(&w.title, &app), h, 13.0, 600, ui.c.text);
-    // The window in front leaves a row under its picture for its label: the live picture
+    // A labelled card leaves a row under its picture for its label: the live picture
     // is drawn over everything painted, so a label on top of it would never be seen.
-    let room = if closes && w.hwnd == ui.st.active { 24.0 } else { 0.0 };
+    // The "In front" pill in that row is drawn by the caller; the "Minimised" one
+    // is drawn here, in the same place and shape.
+    let label = ledge_core::preview::label(w.minimized, w.hwnd == ui.st.active, closes);
+    let room = if label == ledge_core::preview::Label::None { 0.0 } else { 24.0 };
     let shot = rect(r.x + 8.0, r.y + 36.0, r.w - 16.0, r.h - 44.0 - room);
     ui.p.fill(shot, 9.0, ui.c.card);
-    if !w.minimized {
-        ui.out.thumbs.push((w.hwnd, shot));
-    } else {
-        // A minimised window has no live picture; without words, four of them would be four
-        // copies of the same icon. It says what it is and that it is put away.
-        if let Some(id) = &owner {
-            ui.picture(&IconRef::App(id.clone()), rect(shot.cx() - 20.0, shot.cy() - 42.0, 40.0, 40.0));
-        }
-        ui.center(ledge_core::tasks::window_label(&w.title, &app), rect(shot.x + 10.0, shot.cy() + 4.0, shot.w - 20.0, 20.0), 12.5, 600, ui.c.text);
-        ui.center(tr("Minimised"), rect(shot.x + 10.0, shot.cy() + 26.0, shot.w - 20.0, 18.0), 11.5, 400, ui.c.dim);
+    // Every window gets its picture, minimised ones too: DWM shows a
+    // minimised window's last frame, so the card is current at once
+    // instead of an icon standing in for a picture that never loads.
+    ui.out.thumbs.push((w.hwnd, shot));
+    if label == ledge_core::preview::Label::Minimised {
+        let text = tr("Minimised");
+        let wdt = ui.p.measure(text, 10.5, 600) + 16.0;
+        let pill = rect(r.x + 10.0, r.bottom() - 28.0, wdt, 18.0);
+        ui.p.fill(pill, 9.0, ui.c.card);
+        ui.center(text, pill, 10.5, 600, ui.c.dim);
     }
 }
 
@@ -905,10 +914,19 @@ pub fn body(ui: &mut Ui, w: &What) {
     if *w == What::Widget(Island::Ai) {
         // The connected agents first, each with its hover stat card;
         // the plan cards with the limit bars follow.
-        ui.text(tr("Connected agents"), a.cut_top(AGENT_HEAD).inset(2.0, 4.0), 12.5, 600, ui.c.dim);
+        let mut head = a.cut_top(AGENT_HEAD);
+        let refresh = head.cut_right(92.0).center(88.0, 24.0);
+        ui.button(refresh, None, tr("Refresh"), Kind::Normal, Act::LimitsRefresh);
+        ui.text(tr("Connected agents"), head.inset(2.0, 4.0), 12.5, 600, ui.c.dim);
         for row in agent_rows(st) {
             let r = a.cut_top(AGENT_ROW);
             agent_row(ui, rect(r.x, r.y, r.w, r.h - 8.0), &row);
+        }
+        if st.limits_checked > 0 {
+            let r = a.cut_top(22.0);
+            ui.text(&format!("{} {}", tr("Last checked"), ago(utc(st), st.limits_checked)), r.inset(2.0, 2.0), 11.5, 400, ui.c.faint);
+        } else {
+            a.cut_top(22.0);
         }
         a.cut_top(2.0);
         let all: Vec<_> = plans(st).cloned().collect();
