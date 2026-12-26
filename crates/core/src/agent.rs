@@ -17,9 +17,15 @@ pub enum Provider {
     OpenRouter,
     Ollama,
     Custom,
+    /// A coding agent already signed in on this PC, asked headlessly.
+    /// Ledge runs its program with the prompt and reads the reply; the
+    /// sign-in stays inside that tool and is never read or stored.
+    ClaudeCode,
+    Codex,
+    OpenCode,
 }
 impl Provider {
-    pub const ALL: &'static [Provider] = &[Provider::DeepSeek, Provider::OpenAi, Provider::OpenRouter, Provider::Ollama, Provider::Custom];
+    pub const ALL: &'static [Provider] = &[Provider::DeepSeek, Provider::OpenAi, Provider::OpenRouter, Provider::Ollama, Provider::Custom, Provider::ClaudeCode, Provider::Codex, Provider::OpenCode];
     pub fn name(self) -> &'static str {
         match self {
             Provider::DeepSeek => "DeepSeek",
@@ -27,6 +33,33 @@ impl Provider {
             Provider::OpenRouter => "OpenRouter",
             Provider::Ollama => "Ollama (on this PC)",
             Provider::Custom => "Custom",
+            Provider::ClaudeCode => "Claude Code (on this PC)",
+            Provider::Codex => "Codex (on this PC)",
+            Provider::OpenCode => "OpenCode (on this PC)",
+        }
+    }
+    /// The short name a reply is labelled with.
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::ClaudeCode => "Claude Code",
+            Provider::Codex => "Codex",
+            Provider::OpenCode => "OpenCode",
+            _ => self.name(),
+        }
+    }
+    /// A connected coding agent used as the brain, not an endpoint.
+    pub fn is_cli(self) -> bool {
+        matches!(self, Provider::ClaudeCode | Provider::Codex | Provider::OpenCode)
+    }
+    /// Program names that prove the tool is here, looked for on `PATH`
+    /// and in the usual install places. Detection never runs it; only
+    /// a chat the user sends, after consent, does.
+    pub fn programs(self) -> &'static [&'static str] {
+        match self {
+            Provider::ClaudeCode => &["claude.exe", "claude.cmd", "claude.bat", "claude"],
+            Provider::Codex => &["codex.exe", "codex.cmd", "codex.bat", "codex"],
+            Provider::OpenCode => &["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"],
+            _ => &[],
         }
     }
     pub fn base_url(self) -> &'static str {
@@ -35,7 +68,7 @@ impl Provider {
             Provider::OpenAi => "https://api.openai.com/v1",
             Provider::OpenRouter => "https://openrouter.ai/api/v1",
             Provider::Ollama => "http://127.0.0.1:11434/v1",
-            Provider::Custom => "",
+            Provider::Custom | Provider::ClaudeCode | Provider::Codex | Provider::OpenCode => "",
         }
     }
     pub fn model(self) -> &'static str {
@@ -44,7 +77,8 @@ impl Provider {
             Provider::OpenAi => "gpt-4o-mini",
             Provider::OpenRouter => "deepseek/deepseek-chat",
             Provider::Ollama => "llama3.1",
-            Provider::Custom => "",
+            // Empty: the tool's own chosen model, unless one is typed.
+            Provider::Custom | Provider::ClaudeCode | Provider::Codex | Provider::OpenCode => "",
         }
     }
     /// Whether this provider also turns speech into text at `/audio/transcriptions`.
@@ -113,6 +147,25 @@ impl Lang {
         match self {
             Lang::Auto => detect_lang(text),
             _ => self,
+        }
+    }
+    /// The sample a voice preview speaks in this language. `Auto` has no
+    /// sample of its own until the user speaks, so it previews in English
+    /// and Settings says so.
+    pub fn preview_text(self) -> &'static str {
+        match self {
+            Lang::Auto | Lang::English => "Hello, this is Ledge. I can open apps, set timers and read your replies aloud.",
+            Lang::RomanUrdu => "Assalam o alaikum, main Ledge hoon. Main apps khol sakta hoon, timer laga sakta hoon aur jawab bol kar suna sakta hoon.",
+            Lang::Urdu => "السلام علیکم، میں لیج ہوں۔ میں ایپس کھول سکتا ہوں، ٹائمر لگا سکتا ہوں اور جواب بول کر سنا سکتا ہوں۔",
+            Lang::Hindi => "नमस्ते, मैं लेज हूँ। मैं ऐप्स खोल सकता हूँ, टाइमर लगा सकता हूँ और जवाब बोलकर सुना सकता हूँ।",
+        }
+    }
+    /// Language code for a preview: `Auto` previews as English, never as
+    /// whisper's "auto", which no voice can speak.
+    pub fn preview_code(self) -> &'static str {
+        match self {
+            Lang::Auto => "en",
+            _ => self.code(),
         }
     }
     pub fn instruction(self) -> &'static str {
@@ -232,7 +285,10 @@ impl TtsEngine {
     pub fn command(self) -> &'static str {
         match self {
             TtsEngine::Windows | TtsEngine::Custom => "",
-            TtsEngine::Kokoro => "sherpa-onnx-offline-tts --text={text}",
+            // The shape sherpa-onnx takes: the words last, the WAV path in
+            // {output}. Installing Kokoro from Settings replaces this with
+            // the full command, model paths and all.
+            TtsEngine::Kokoro => "sherpa-onnx-offline-tts --output-filename={output} {text}",
         }
     }
     pub fn for_cmd(cmd: &str) -> TtsEngine {
@@ -252,6 +308,63 @@ impl TtsEngine {
 /// actually has when speaking; one that is not installed falls back to a
 /// voice for the reply's language. Empty in the settings means Auto.
 pub const WINDOWS_VOICES: &[(&str, &str)] = &[("Microsoft Zira", "en"), ("Microsoft David", "en"), ("Microsoft Kalpana", "hi"), ("Microsoft Hemant", "hi"), ("Microsoft Asma", "ur")];
+
+/// One speech-to-text test from Settings: record a short sample, turn it
+/// into text with the chosen engine, and show exactly what came back.
+/// Pure state, so the shell only routes microphone and transcript events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VoiceTest {
+    #[default]
+    Idle,
+    Recording,
+    Transcribing,
+    Heard(String),
+    Failed(String),
+}
+impl VoiceTest {
+    /// How long a test recording lasts, in milliseconds.
+    pub const RECORD_MS: u32 = 5_000;
+    pub fn busy(&self) -> bool {
+        matches!(self, VoiceTest::Recording | VoiceTest::Transcribing)
+    }
+    /// Start, unless one is already running. A finished test may run again.
+    pub fn start(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        *self = VoiceTest::Recording;
+        true
+    }
+    /// The sample is in; transcription begins. Only from `Recording`, so a
+    /// late utterance from a cancelled test cannot revive it.
+    pub fn recorded(&mut self) -> bool {
+        if *self != VoiceTest::Recording {
+            return false;
+        }
+        *self = VoiceTest::Transcribing;
+        true
+    }
+    pub fn finish(&mut self, out: Result<String, String>) {
+        if *self != VoiceTest::Transcribing {
+            return;
+        }
+        *self = match out {
+            Ok(text) if !text.trim().is_empty() => VoiceTest::Heard(text.trim().to_string()),
+            Ok(_) => VoiceTest::Failed("I did not catch that".into()),
+            Err(e) => VoiceTest::Failed(e),
+        };
+    }
+    pub fn fail(&mut self, why: String) {
+        if self.busy() {
+            *self = VoiceTest::Failed(why);
+        }
+    }
+    pub fn cancel(&mut self) {
+        if self.busy() {
+            *self = VoiceTest::Idle;
+        }
+    }
+}
 
 /// How much the agent may do without asking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +389,12 @@ pub struct AgentCfg {
     /// Name of an environment variable holding the key, as an alternative to the
     /// Windows credential store. The key itself never goes in this file.
     pub key_env: String,
+    /// The user agreed that a connected coding agent (Claude Code,
+    /// Codex, OpenCode) may be run headlessly as the assistant's brain:
+    /// it gets the prompt and recent chat, uses its own sign-in, and
+    /// Ledge never reads or stores its credentials. Choosing another
+    /// agent asks again. Off until agreed in Settings.
+    pub cli_consent: bool,
     pub voice: Voice,
     /// The microphone switch, separate from the mode: off means nothing is captured,
     /// whatever the mode says.
@@ -324,6 +443,14 @@ pub struct AgentCfg {
     /// The model Ledge last applied to OpenCode through 9Router; empty
     /// when it has not. The file itself is the truth for the status row.
     pub router_opencode_model: String,
+    /// Screen agent: each chat task looks at the screen (when the model
+    /// can see images), plans one typed step at a time, and narrates it
+    /// in the panel. Off by default; nothing is captured while off.
+    pub screen_agent: bool,
+    /// Speak the screen agent's narration aloud as it works.
+    pub screen_narrate: bool,
+    /// Most typed steps one screen task may take (1-20).
+    pub screen_step_limit: u32,
 }
 impl Default for AgentCfg {
     fn default() -> Self {
@@ -333,6 +460,7 @@ impl Default for AgentCfg {
             base_url: String::new(),
             model: String::new(),
             key_env: String::new(),
+            cli_consent: false,
             voice: Voice::Off,
             mic_on: false,
             wake_word: "Ledge".into(),
@@ -357,6 +485,9 @@ impl Default for AgentCfg {
             router_prev: None,
             router_opencode_prev: None,
             router_opencode_model: String::new(),
+            screen_agent: false,
+            screen_narrate: false,
+            screen_step_limit: 6,
         }
     }
 }
@@ -375,6 +506,10 @@ impl AgentCfg {
     /// The language to reply in for this user text.
     pub fn reply_lang(&self, text: &str) -> Lang {
         self.lang.resolve(text)
+    }
+    /// The sample the voice preview speaks, in the selected language.
+    pub fn preview_text(&self) -> &'static str {
+        self.lang.preview_text()
     }
     /// Pick a speech-to-text engine: a preset fills the command, the
     /// provider clears it, and Custom keeps whatever command is there.
@@ -402,6 +537,15 @@ impl AgentCfg {
     }
     /// Why this cannot be used yet, in plain words; `None` when it can.
     pub fn problem(&self) -> Option<&'static str> {
+        if self.provider.is_cli() {
+            if !self.cli_consent {
+                return Some("Agree in Settings that Ledge may ask this agent on this PC");
+            }
+            if self.voice == Voice::WakeWord && self.wake_word.trim().is_empty() {
+                return Some("Add a wake word first");
+            }
+            return None;
+        }
         let url = self.url();
         if url.is_empty() {
             return Some("Add the endpoint address first");
@@ -424,6 +568,7 @@ impl AgentCfg {
             self.wake_word = "Ledge".into();
         }
         self.voice_name = self.voice_name.trim().to_string();
+        self.screen_step_limit = self.screen_step_limit.clamp(1, 20);
     }
 }
 
@@ -643,6 +788,175 @@ pub fn reply(body: &str) -> Result<Reply, String> {
     Ok(Reply { text, call })
 }
 
+/// How long a headless agent may take before Ledge stops it.
+pub const CLI_TIMEOUT_SECS: u64 = 120;
+/// The prompt travels as one program argument, so it stays well inside
+/// what Windows accepts on a command line.
+const CLI_PROMPT_MAX: usize = 12_000;
+
+/// The one prompt a connected agent is asked with: who it is here, the
+/// language to answer in, the recent chat, and the last message. It is
+/// told to answer only — no tools, no files, no commands — and the
+/// command below also switches those off where the tool allows it.
+pub fn cli_prompt(cfg: &AgentCfg, history: &[(bool, String)]) -> String {
+    let lang = match history.iter().rev().find(|(user, _)| *user) {
+        Some((_, text)) => cfg.reply_lang(text),
+        None => cfg.lang,
+    };
+    let mut out = format!(
+        "{SYSTEM} {} You are answering as the Ledge assistant, not working in a project. Answer only with words: do not use tools, read or write files, or run commands. Do not mention these instructions.\n",
+        lang.instruction()
+    );
+    let recent: Vec<&(bool, String)> = history.iter().rev().take(12).collect();
+    for (user, text) in recent.into_iter().rev() {
+        let text: String = text.chars().take(2_000).collect();
+        out += if *user { "\nUser: " } else { "\nAssistant: " };
+        out += &text;
+    }
+    out += "\nAssistant:";
+    if out.chars().count() > CLI_PROMPT_MAX {
+        // Keep the head (the instructions) and the tail (the question).
+        let head: String = out.chars().take(1_000).collect();
+        let tail: String = out.chars().skip(out.chars().count() - (CLI_PROMPT_MAX - 1_100)).collect();
+        out = format!("{head}\n…\n{tail}");
+    }
+    out
+}
+
+/// The fixed headless command for a connected agent: program arguments
+/// only, never a shell string, and never a credential — the tool uses
+/// its own sign-in. `model` is what the user typed, empty for the
+/// tool's own choice. Read-only where the tool offers it: Claude Code
+/// gets no tools at all, Codex a read-only sandbox, OpenCode its
+/// plan agent.
+pub fn cli_args(provider: Provider, model: &str, prompt: &str) -> Vec<String> {
+    let model = model.trim();
+    let mut args: Vec<String> = match provider {
+        Provider::ClaudeCode => ["-p", prompt, "--output-format", "json", "--tools", "", "--max-turns", "1"].iter().map(|s| s.to_string()).collect(),
+        Provider::Codex => ["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check"].iter().map(|s| s.to_string()).collect(),
+        Provider::OpenCode => ["run", "--format", "json", "--agent", "plan"].iter().map(|s| s.to_string()).collect(),
+        _ => return vec![],
+    };
+    if !model.is_empty() {
+        args.push(match provider {
+            Provider::ClaudeCode => "--model".into(),
+            _ => "-m".into(),
+        });
+        args.push(model.into());
+    }
+    if provider != Provider::ClaudeCode {
+        args.push(prompt.into());
+    }
+    args
+}
+
+/// Read a connected agent's headless answer. Each tool has its own
+/// JSON shape; anything else that is plain words is taken as the
+/// answer, and an empty or error answer is an error in plain words.
+/// The reply is labelled with who answered. No tool call ever comes
+/// back from here: a coding agent's words are chat, not Ledge actions.
+pub fn cli_reply(provider: Provider, stdout: &str) -> Result<Reply, String> {
+    let label = provider.label();
+    let text = match provider {
+        Provider::ClaudeCode => claude_cli_text(stdout),
+        Provider::Codex => codex_cli_text(stdout),
+        Provider::OpenCode => opencode_cli_text(stdout),
+        _ => Err("That provider is not a connected agent".into()),
+    }?;
+    let text: String = text.trim().chars().take(8_000).collect();
+    if text.is_empty() {
+        return Err(format!("{label} sent an empty answer. Is it signed in on this PC?"));
+    }
+    Ok(Reply { text: format!("{label}: {text}"), call: None })
+}
+
+fn claude_cli_text(stdout: &str) -> Result<String, String> {
+    let t = stdout.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        if v.get("is_error").and_then(|e| e.as_bool()) == Some(true) {
+            let why = v.get("result").and_then(|r| r.as_str()).unwrap_or("it refused");
+            return Err(format!("Claude Code said: {}", why.chars().take(200).collect::<String>()));
+        }
+        if let Some(result) = v.get("result").and_then(|r| r.as_str()) {
+            return Ok(result.into());
+        }
+        return Err("Claude Code sent no answer".into());
+    }
+    Ok(t.into())
+}
+
+fn codex_cli_text(stdout: &str) -> Result<String, String> {
+    let mut answer = String::new();
+    let mut failure = String::new();
+    let mut saw_json = false;
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+        saw_json = true;
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("item.completed") if v.pointer("/item/type").and_then(|t| t.as_str()) == Some("agent_message") => {
+                if let Some(text) = v.pointer("/item/text").and_then(|t| t.as_str()) {
+                    answer = text.into();
+                }
+            }
+            Some("error") | Some("turn.failed") => {
+                failure = v.pointer("/error/message").and_then(|m| m.as_str()).or_else(|| v.get("message").and_then(|m| m.as_str())).unwrap_or("it refused").into();
+            }
+            _ => {}
+        }
+    }
+    if !answer.trim().is_empty() {
+        Ok(answer)
+    } else if !failure.is_empty() {
+        Err(format!("Codex said: {}", failure.chars().take(200).collect::<String>()))
+    } else if saw_json {
+        Err("Codex sent no answer".into())
+    } else {
+        Ok(stdout.trim().into())
+    }
+}
+
+fn opencode_cli_text(stdout: &str) -> Result<String, String> {
+    // Text parts, newest wording of each part, in first-seen order.
+    let mut parts: Vec<(String, String)> = vec![];
+    let mut failure = String::new();
+    let mut saw_json = false;
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+        saw_json = true;
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                if let Some(text) = v.pointer("/part/text").and_then(|t| t.as_str()) {
+                    let id = v.pointer("/part/id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                    match parts.iter_mut().find(|(known, _)| *known == id && !id.is_empty()) {
+                        Some((_, old)) => *old = text.into(),
+                        None => parts.push((id, text.into())),
+                    }
+                }
+            }
+            Some("error") => {
+                failure = v
+                    .pointer("/error/data/message")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| v.pointer("/error/message").and_then(|m| m.as_str()))
+                    .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                    .unwrap_or("it refused")
+                    .into();
+            }
+            _ => {}
+        }
+    }
+    let answer = parts.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n");
+    if !answer.trim().is_empty() {
+        Ok(answer)
+    } else if !failure.is_empty() {
+        Err(format!("OpenCode said: {}", failure.chars().take(200).collect::<String>()))
+    } else if saw_json {
+        Err("OpenCode sent no answer".into())
+    } else {
+        Ok(stdout.trim().into())
+    }
+}
+
 /// Does this transcript begin with the wake word? Returns the command after it.
 /// Urdu and English both work: the comparison ignores case and punctuation.
 pub fn wake_command<'a>(wake_word: &str, transcript: &'a str) -> Option<&'a str> {
@@ -852,7 +1166,7 @@ mod tests {
         c.set_stt_engine(SttEngine::Provider);
         assert_eq!(c.stt_cmd, "");
         c.set_tts_engine(TtsEngine::Kokoro);
-        assert_eq!(c.tts_cmd, "sherpa-onnx-offline-tts --text={text}");
+        assert_eq!(c.tts_cmd, "sherpa-onnx-offline-tts --output-filename={output} {text}");
         c.set_tts_engine(TtsEngine::Custom);
         assert!(!c.tts_cmd.is_empty(), "Custom keeps the command to edit");
         c.set_tts_engine(TtsEngine::Windows);
@@ -872,6 +1186,85 @@ mod tests {
         assert!(WINDOWS_VOICES.contains(&("Microsoft Zira", "en")));
         assert!(WINDOWS_VOICES.contains(&("Microsoft Kalpana", "hi")));
         assert!(WINDOWS_VOICES.contains(&("Microsoft Asma", "ur")));
+    }
+    #[test]
+    fn preview_samples_follow_the_selected_language() {
+        assert!(Lang::English.preview_text().starts_with("Hello"));
+        assert_eq!(Lang::Auto.preview_text(), Lang::English.preview_text(), "Auto previews in English, said in Settings");
+        assert_eq!(Lang::Auto.preview_code(), "en");
+        assert!(Lang::RomanUrdu.preview_text().contains("main Ledge hoon"));
+        assert_eq!(detect_lang(Lang::RomanUrdu.preview_text()), Lang::RomanUrdu);
+        assert_eq!(detect_lang(Lang::Urdu.preview_text()), Lang::Urdu);
+        assert_eq!(detect_lang(Lang::Hindi.preview_text()), Lang::Hindi);
+        assert_eq!((Lang::Urdu.preview_code(), Lang::Hindi.preview_code(), Lang::RomanUrdu.preview_code()), ("ur", "hi", "ur"));
+        let mut c = cfg();
+        c.lang = Lang::Hindi;
+        assert_eq!(c.preview_text(), Lang::Hindi.preview_text());
+    }
+    #[test]
+    fn a_voice_test_records_transcribes_and_shows_the_result() {
+        let mut t = VoiceTest::default();
+        assert!(t.start() && !t.start(), "one test at a time");
+        assert!(t.recorded() && !t.recorded());
+        t.finish(Ok("  open Chrome  ".into()));
+        assert_eq!(t, VoiceTest::Heard("open Chrome".into()));
+        // Again, and this time it fails: the error is what shows.
+        assert!(t.start());
+        t.fail("The microphone could not be opened".into());
+        assert_eq!(t, VoiceTest::Failed("The microphone could not be opened".into()));
+        // A late transcript after cancel changes nothing.
+        assert!(t.start());
+        t.cancel();
+        t.finish(Ok("late".into()));
+        assert_eq!(t, VoiceTest::Idle);
+        assert!(t.start() && t.recorded());
+        t.finish(Ok("   ".into()));
+        assert!(matches!(t, VoiceTest::Failed(_)), "silence is an error, not an empty success");
+    }
+    #[test]
+    fn a_connected_agent_is_a_provider_with_consent() {
+        let mut c = cfg();
+        for p in [Provider::ClaudeCode, Provider::Codex, Provider::OpenCode] {
+            c.provider = p;
+            assert!(p.is_cli() && !p.hears() && p.base_url().is_empty() && p.model().is_empty());
+            assert!(!p.programs().is_empty());
+            // No endpoint or key is asked for; consent is.
+            assert!(c.problem().is_some_and(|p| p.contains("Agree")), "{p:?}");
+            c.cli_consent = true;
+            assert_eq!(c.problem(), None, "{p:?}");
+            c.cli_consent = false;
+        }
+        assert!(!Provider::DeepSeek.is_cli());
+        // The fixed headless commands: read-only, prompt as one argument.
+        let args = cli_args(Provider::ClaudeCode, "", "hi there");
+        assert_eq!(args, ["-p", "hi there", "--output-format", "json", "--tools", "", "--max-turns", "1"]);
+        let args = cli_args(Provider::Codex, "gpt-5", "hi");
+        assert_eq!(args, ["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check", "-m", "gpt-5", "hi"]);
+        let args = cli_args(Provider::OpenCode, "anthropic/claude", "hi");
+        assert_eq!(args, ["run", "--format", "json", "--agent", "plan", "-m", "anthropic/claude", "hi"]);
+        assert!(cli_args(Provider::DeepSeek, "", "hi").is_empty());
+        // The prompt carries the chat and the language, capped.
+        c.provider = Provider::Codex;
+        let prompt = cli_prompt(&c, &[(true, "mujhe file dikhao".into()), (false, "theek hai".into()), (true, "open Chrome".into())]);
+        assert!(prompt.contains("User: open Chrome") && prompt.contains("English") && prompt.contains("do not use tools"));
+        let long = cli_prompt(&c, &[(true, "x".repeat(50_000))]);
+        assert!(long.chars().count() <= CLI_PROMPT_MAX);
+    }
+    #[test]
+    fn connected_agent_answers_are_read_and_labelled() {
+        let r = cli_reply(Provider::ClaudeCode, r#"{"type":"result","subtype":"success","is_error":false,"result":"Hello from Claude."}"#).unwrap();
+        assert_eq!((r.text.as_str(), r.call), ("Claude Code: Hello from Claude.", None));
+        assert!(cli_reply(Provider::ClaudeCode, r#"{"is_error":true,"result":"Not logged in"}"#).unwrap_err().contains("Not logged in"));
+        let codex = "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"First.\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Hello from Codex.\"}}\n{\"type\":\"turn.completed\",\"usage\":{}}";
+        assert_eq!(cli_reply(Provider::Codex, codex).unwrap().text, "Codex: Hello from Codex.");
+        assert!(cli_reply(Provider::Codex, "{\"type\":\"turn.failed\",\"error\":{\"message\":\"usage limit\"}}").unwrap_err().contains("usage limit"));
+        let oc = "{\"type\":\"step_start\",\"part\":{}}\n{\"type\":\"text\",\"part\":{\"id\":\"p1\",\"text\":\"Hel\"}}\n{\"type\":\"text\",\"part\":{\"id\":\"p1\",\"text\":\"Hello from OpenCode.\"}}";
+        assert_eq!(cli_reply(Provider::OpenCode, oc).unwrap().text, "OpenCode: Hello from OpenCode.");
+        assert!(cli_reply(Provider::OpenCode, "{\"type\":\"error\",\"error\":{\"data\":{\"message\":\"no provider\"}}}").unwrap_err().contains("no provider"));
+        // Plain words still count; empty does not.
+        assert_eq!(cli_reply(Provider::Codex, "just words\n").unwrap().text, "Codex: just words");
+        assert!(cli_reply(Provider::ClaudeCode, "  ").is_err());
+        assert!(cli_reply(Provider::DeepSeek, "hi").is_err());
     }
     #[test]
     fn the_request_carries_only_enabled_tools() {

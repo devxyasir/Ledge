@@ -1,5 +1,5 @@
 //! What coding agents are doing: T3 Code from its own records, and Claude
-//! Code / OpenCode / Antigravity from the small event files their hooks leave
+//! Code / Codex / OpenCode / Antigravity from the small event files their hooks leave
 //! for Ledge (see `hooks`). One list, one set of phases, for the pill and
 //! the panel.
 use crate::config::{Agents, Alerts};
@@ -101,7 +101,7 @@ pub struct Agent {
     pub project: String,
     pub run: String,
     pub phase: Phase,
-    /// Who reported it: `t3`, `claude`, `opencode` or `antigravity`.
+    /// Who reported it: `t3`, `claude`, `codex`, `opencode` or `antigravity`.
     pub source: String,
     /// The folder it works in, when the hook said so. Display only.
     pub cwd: String,
@@ -119,6 +119,7 @@ impl Agent {
     pub fn source_name(&self) -> &'static str {
         match self.source.as_str() {
             "claude" => "Claude Code",
+            "codex" => "Codex",
             "opencode" => "OpenCode",
             "antigravity" => "Antigravity",
             _ => "T3 Code",
@@ -285,7 +286,7 @@ pub fn parse_event(text: &str, now: i64) -> Option<Agent> {
     if m["v"].as_i64() != Some(1) {
         return None;
     }
-    let source = m["source"].as_str().filter(|s| matches!(*s, "claude" | "opencode" | "antigravity"))?;
+    let source = m["source"].as_str().filter(|s| matches!(*s, "claude" | "codex" | "opencode" | "antigravity"))?;
     let session = clean(m["session"].as_str()?, 256);
     let cwd = clean(m["cwd"].as_str()?, 1024);
     let mut project = clean(m["project"].as_str()?, 256);
@@ -500,6 +501,10 @@ mod tests {
         ] {
             assert!(parse_event(bad, now).is_none(), "{bad}");
         }
+        // Codex reports the same way, read-only.
+        let codex = format!(r#"{{"v":1,"source":"codex","session":"s","project":"app","cwd":"C:/app","phase":"working","since":{now},"window":0}}"#);
+        let a = parse_event(&codex, now).unwrap();
+        assert_eq!((a.phase, a.source_name()), (Phase::Working, "Codex"));
         // Display text is cleaned of control and bidi characters.
         let sneaky = format!(r#"{{"v":1,"source":"claude","session":"s","project":"a{}b","cwd":"c","phase":"done","since":{now},"window":0}}"#, '\u{202e}');
         assert_eq!(parse_event(&sneaky, now).unwrap().project, "ab");
