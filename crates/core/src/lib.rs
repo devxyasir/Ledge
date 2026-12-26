@@ -19,6 +19,7 @@ pub mod recents;
 pub mod release;
 pub mod removal;
 pub mod router;
+pub mod scrollbar;
 pub mod search;
 pub mod settings_search;
 pub mod stash;
@@ -26,6 +27,7 @@ pub mod store;
 pub mod tasks;
 pub mod toast;
 pub mod tray_menu;
+pub mod tray_pins;
 pub mod usage;
 
 pub use ledge_shapes::{color, geom, rect, Rect};
