@@ -78,6 +78,7 @@ pub const CATALOGUE: &[Entry] = &[
     // Seasons
     e("Season", "seasons", "season seasons spring summer autumn fall winter snow petals leaves fireflies auto weather normal"),
     e("How much falls", "seasons", "season intensity light medium heavy snow rain amount particles"),
+    e("Quality", "seasons", "season quality lite full weak pc performance snow detail"),
     e("Where it stands", "seasons", "season desktop above windows overlay place"),
     e("Hemisphere", "seasons", "season hemisphere north south auto date"),
     e("Falling things", "seasons", "season particles snow petals leaves fireflies falling"),
