@@ -50,7 +50,7 @@ pub fn grows_from(w: &What) -> Option<Island> {
         What::Home | What::Start | What::Code | What::Shot | What::Update => Some(Island::Pill),
         // Win+V is its own floating card; the pill keeps its size.
         What::Clips => None,
-        What::Quick(_) => Some(Island::Status),
+        What::Quick(_) | What::Calendar => Some(Island::Status),
         _ => None,
     }
 }

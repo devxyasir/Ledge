@@ -331,7 +331,7 @@ fn new_version(newer: bool) -> Update {
         item("Notifications show the picture of whoever wrote."),
     ];
     let version = if newer { Version(own.0, own.1 + 1, 0) } else { own };
-    let release = Release { version, notes, url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new() };
+    let release = Release { version, notes, url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new(), sig_url: String::new(), sig_api: String::new() };
     Update { release: Some(release), stage: Stage::Rest, looked: Some(Date::new(2026, 5, 14).at(16 * 60)) }
 }
 
@@ -496,7 +496,15 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
                 62 => "Recipes",
                 _ => "Ideas for the garden",
             };
-            st.wins.push(os::wins::Win { hwnd: *w, title: title.into(), aumid: t.id.clone(), exe: String::new(), pid: 1, minimized: w % 4 == 3, monitor: 1 });
+            // One app is a browser with two profiles, so renders show the chips and badge.
+            let profile = (t.id == st.tasks[0].id).then(|| os::browsers::WindowProfile {
+                browser: "Chrome".into(),
+                dir: if w % 2 == 0 { "Profile 2".into() } else { "Default".into() },
+                name: if w % 2 == 0 { "Personal".into() } else { "Work".into() },
+                picture: None,
+            });
+            let exe = if profile.is_some() { "chrome.exe".into() } else { String::new() };
+            st.wins.push(os::wins::Win { hwnd: *w, title: title.into(), aumid: t.id.clone(), exe, pid: 1, minimized: w % 4 == 3, monitor: 1, profile });
         }
     }
     st.active = 21;
@@ -616,7 +624,12 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
             st.screen.add(day.add(-d), a, 900 * (5 - i as i64) + d * 700);
         }
     }
-    st.recent = vec![("notepad.exe".into(), r"C:\Windows\notepad.exe".into()), ("win.ini".into(), r"C:\Windows\win.ini".into())];
+    // One today, one yesterday, one earlier, so renders show all headings.
+    st.recent = vec![
+        ("notepad.exe".into(), r"C:\Windows\notepad.exe".into(), st.now - 3600),
+        ("win.ini".into(), r"C:\Windows\win.ini".into(), st.now - 86_400),
+        ("notes.txt".into(), r"C:\Users\Yasir\Documents\notes.txt".into(), st.now - 5 * 86_400),
+    ];
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
