@@ -4,9 +4,9 @@ use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
 use ledge_core::config::*;
-use ledge_core::date::minutes;
-use ledge_core::i18n::{plural, tr};
-use ledge_core::release::Version;
+use ledge_core::date::{minutes, Date};
+use ledge_core::i18n::{long_date, plural, tr};
+use ledge_core::release::{UpdateStatus, Version};
 use ledge_core::usage::seats;
 use ledge_core::{rect, Rect};
 use std::rc::Rc;
@@ -20,12 +20,14 @@ const ROW_RADIUS: f32 = 14.0;
 fn page(p: Page) -> (char, &'static str) {
     match p {
         Page::General => (g::SETTINGS, tr("General")),
-        Page::Look => (g::BRUSH, tr("Appearance")),
+        Page::Look => (g::BRUSH, tr("Look")),
         Page::Bar => (g::APPS, tr("Bar")),
         Page::Home => (g::HOME, tr("Home panel")),
+        Page::Windows => (g::WINDOW, tr("Windows & previews")),
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
+        Page::Agents => (g::CODE, tr("Agents")),
         Page::Ai => (g::BOLT, tr("AI agent")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
@@ -39,9 +41,11 @@ pub fn page_of(key: &str) -> Page {
         "look" => Page::Look,
         "bar" => Page::Bar,
         "home" => Page::Home,
+        "windows" => Page::Windows,
         "search" => Page::Search,
         "alerts" => Page::Alerts,
         "keys" => Page::Keys,
+        "agents" => Page::Agents,
         "ai" => Page::Ai,
         "feeds" => Page::Feeds,
         "privacy" => Page::Privacy,
@@ -52,31 +56,34 @@ pub fn page_of(key: &str) -> Page {
 
 /// The navigation, grouped. Every page is in exactly one group.
 const GROUPS: &[(&str, &[Page])] = &[
-    ("Bar and look", &[Page::Look, Page::Bar, Page::Home]),
-    ("Apps and alerts", &[Page::Search, Page::Alerts, Page::Keys]),
-    ("Assistant", &[Page::Ai]),
-    ("System", &[Page::General, Page::Feeds, Page::Privacy, Page::About]),
+    ("Appearance", &[Page::Look, Page::Bar, Page::Home]),
+    ("Windows and apps", &[Page::Windows, Page::Search, Page::Keys]),
+    ("Smart", &[Page::Agents, Page::Ai, Page::Feeds, Page::Alerts]),
+    ("System", &[Page::General, Page::Privacy, Page::About]),
 ];
 
 pub fn draw(ui: &mut Ui, p: Page) {
     let c = ui.c;
     let mut a = ui.p.area();
     let mut nav = a.cut_left(NAV).inset(12.0, 14.0);
-    let mut top = nav.cut_top(46.0);
+    let mut top = nav.cut_top(40.0);
     top.cut_left(8.0);
     mark(ui, top.cut_left(22.0).center(20.0, 20.0));
     top.cut_left(10.0);
     ui.text(ledge_core::APP, top, 15.0, 600, c.text);
-    // Search: typing filters the catalogue; a result jumps to its page.
+    // Search at the top, results directly under it. The draft is read
+    // on every draw and typing redraws, so results update per
+    // keystroke, half-typed words included; a result jumps to its
+    // page and highlights its row there.
     let query = ui.st.draft(Field::SettingsSearch).trim().to_string();
     ui.field(nav.cut_top(38.0), Field::SettingsSearch, tr("Search settings"), Some(g::SEARCH), 13.0);
-    nav.cut_top(10.0);
+    nav.cut_top(8.0);
     if query.is_empty() {
         for (heading, pages) in GROUPS {
-            let h = nav.cut_top(22.0);
+            let h = nav.cut_top(20.0);
             ui.text(tr(heading), h.inset(11.0, 0.0), 11.0, 600, c.faint);
             for x in pages.iter().copied() {
-                let r = nav.cut_top(34.0).inset(0.0, 1.0);
+                let r = nav.cut_top(31.0).inset(0.0, 1.0);
                 let on = x == p;
                 let (gl, name) = page(x);
                 if on {
@@ -91,7 +98,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
                     ui.p.circle(r.right() - 14.0, r.cy(), 3.5, c.accent);
                 }
             }
-            nav.cut_top(4.0);
+            nav.cut_top(2.0);
         }
     } else {
         let hits = ledge_core::settings_search::search(&query);
@@ -99,11 +106,11 @@ pub fn draw(ui: &mut Ui, p: Page) {
             let r = nav.cut_top(44.0);
             ui.para(tr("No setting matches that"), r.inset(11.0, 0.0), 12.5, c.dim);
         }
-        for hit in hits.iter().take(9) {
+        for hit in hits.iter().take(10) {
             let target = page_of(hit.page);
             let r = nav.cut_top(46.0).inset(0.0, 1.5);
             let label = tr(hit.label);
-            let spot = ui.spot(r, label, 12.0, Act::Open(What::Settings(target)));
+            let spot = ui.spot(r, label, 12.0, Act::SettingsJump(target, hit.label));
             spot.detail = page(target).1.into();
             if target == p {
                 ui.out.ring = Some((r, 12.0));
@@ -116,6 +123,23 @@ pub fn draw(ui: &mut Ui, p: Page) {
     let mut a = a.inset(26.0, 16.0);
     let mut head = a.cut_top(42.0);
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
+    // Reset this page, and undo back to how it was when opened.
+    // Undo is dim until something on the page has changed.
+    let reset_w = ui.p.measure(tr("Reset this page"), 12.5, 600) + 28.0;
+    let reset_r = rect(head.right() - reset_w, head.cy() - 16.0, reset_w, 32.0);
+    head.cut_right(reset_w + 8.0);
+    ui.button(reset_r, None, tr("Reset this page"), Kind::Normal, Act::SettingsReset(p)).detail =
+        tr("Only the settings on this page. Connected tools, saved keys and Windows choices stay as they are").into();
+    let undo_w = ui.p.measure(tr("Undo"), 12.5, 600) + 28.0;
+    let undo_r = rect(head.right() - undo_w, head.cy() - 16.0, undo_w, 32.0);
+    head.cut_right(undo_w + 8.0);
+    let changed = ui.st.settings_snapshot.as_ref().is_some_and(|(page, snapshot)| *page == p && *snapshot != ui.st.cfg);
+    if changed {
+        ui.button(undo_r, None, tr("Undo"), Kind::Normal, Act::SettingsUndo).detail = tr("Back to how this page was when you opened it").into();
+    } else {
+        ui.p.fill(undo_r, 14.0, c.track.alpha(0.45));
+        ui.center(tr("Undo"), undo_r.inset(8.0, 0.0), 12.5, 600, c.faint);
+    }
     ui.text(page(p).1, head, 20.0, 600, c.text);
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
@@ -141,10 +165,24 @@ struct List<'u, 'a, 'p> {
 type Pick<'x> = (&'x str, bool, Change);
 
 impl List<'_, '_, '_> {
+    /// Whether this row is the one a settings search jump landed on.
+    /// A row whose title carries more after the label still counts:
+    /// "Version 0.6.0", "OpenCode detected".
+    fn highlighted(&self, title: &str) -> bool {
+        self.ui
+            .st
+            .settings_highlight
+            .is_some_and(|label| [label, tr(label)].iter().any(|label| title == *label || title.strip_prefix(label).is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric()))))
+    }
     fn section(&mut self, s: &str) {
         self.a.cut_top(8.0);
         let r = self.a.cut_top(28.0);
         if !self.dry {
+            if self.highlighted(s) {
+                self.ui.p.fill(r, 10.0, self.ui.c.accent.alpha(0.18));
+                self.ui.p.stroke(r, 10.0, 1.5, self.ui.c.accent);
+                self.ui.out.ring = Some((r, 10.0));
+            }
             self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
     }
@@ -159,6 +197,13 @@ impl List<'_, '_, '_> {
         }
         let c = self.ui.c;
         self.ui.p.fill(r, ROW_RADIUS, c.card);
+        if self.highlighted(title) || self.highlighted(sub) {
+            // The row a search jump landed on, ringed and brought
+            // into view by the surface's reveal.
+            self.ui.p.fill(r, ROW_RADIUS, c.accent.alpha(0.14));
+            self.ui.p.stroke(r, ROW_RADIUS, 1.5, c.accent);
+            self.ui.out.ring = Some((r, ROW_RADIUS));
+        }
         let q = r.inset(ROW_PAD, 0.0);
         let w = q.w - ctl - 14.0;
         if sub.is_empty() {
@@ -226,6 +271,7 @@ impl List<'_, '_, '_> {
         let width = |i: Island| match i {
             Island::Apps => 150.0,
             Island::Status => 110.0,
+            Island::Clock => 96.0,
             Island::Pill => 84.0,
             _ => 52.0,
         };
@@ -246,13 +292,16 @@ impl List<'_, '_, '_> {
                 }
                 Island::Apps => {
                     for n in 0..5 {
-                        let d = if cfg.bar.magnify && n == 2 { 9.0 } else { 7.0 };
+                        let d = cfg.bar.icon_px() / 26.0 * if cfg.bar.magnify && n == 2 { 9.0 } else { 7.0 };
                         let col = if n == 2 { c.accent } else { c.dim };
                         ui.p.circle(isl.x + 22.0 + n as f32 * 27.0, isl.cy(), d, col);
                     }
                 }
                 Island::Status => {
                     ui.text("Wi-Fi  90%", rect(isl.x + 10.0, isl.y, isl.w - 16.0, isl.h), 10.5, 400, c.text);
+                }
+                Island::Clock => {
+                    ui.text("9:41", rect(isl.x + 10.0, isl.y, isl.w - 16.0, isl.h), 10.5, 600, c.text);
                 }
                 Island::Ai => {
                     ui.p.circle(isl.cx(), isl.cy(), 7.0, c.accent);
@@ -264,8 +313,58 @@ impl List<'_, '_, '_> {
             x += w + 8.0;
         }
         if cfg.bar.show_desktop {
-            let line = rect(screen.right() - 4.0, y + 3.0, 2.5, h - 6.0);
+            // The real line is 2 units wide and about half the pill's height.
+            let line = rect(screen.right() - 3.5, y + h / 4.0, 2.0, h / 2.0);
             ui.p.fill(line, 1.0, c.text.alpha(0.7));
+        }
+    }
+
+    /// Live preview for the Windows & previews page: three preview
+    /// cards at the chosen size, with the profile badge, close
+    /// button and grouping as they are set below.
+    fn preview_strip(&mut self) {
+        let cfg = &self.ui.st.cfg.windows;
+        let (card_w, card_h) = cfg.preview_size.card();
+        let scale = 0.45;
+        let (w, h) = (card_w * scale, card_h * scale);
+        let group_h = if cfg.group_by_profile { 20.0 } else { 0.0 };
+        let r = self.a.cut_top(52.0 + group_h + h + 16.0).inset(0.0, 3.0);
+        if self.dry {
+            return;
+        }
+        let c = self.ui.c;
+        let ui = &mut *self.ui;
+        ui.p.fill(r, ROW_RADIUS, c.card);
+        ui.text(tr("Preview"), rect(r.x + ROW_PAD, r.y + 10.0, r.w - 2.0 * ROW_PAD, 18.0), 12.5, 600, c.dim);
+        ui.text(tr("Window previews at the size below, updating as you change them"), rect(r.x + ROW_PAD, r.y + 28.0, r.w - 2.0 * ROW_PAD, 16.0), 11.5, 400, c.faint);
+        let profiles = [tr("Work"), tr("Work"), tr("Personal")];
+        let mut x = r.x + ROW_PAD;
+        let y = r.y + 52.0 + group_h;
+        if cfg.group_by_profile {
+            ui.text(&format!("{} · 2", tr("Work")), rect(x, r.y + 50.0, w * 2.0, 18.0), 11.5, 600, c.dim);
+            ui.text(&format!("{} · 1", tr("Personal")), rect(x + 2.0 * (w + 8.0), r.y + 50.0, w, 18.0), 11.5, 600, c.dim);
+        }
+        for (n, profile) in profiles.iter().enumerate() {
+            let card = rect(x, y, w, h);
+            ui.p.fill(card, 12.0, c.card.alpha(0.55));
+            ui.p.stroke(card, 12.0, if n == 0 { 2.0 } else { 1.0 }, if n == 0 { c.accent } else { c.line });
+            let mut head = rect(card.x + 8.0, card.y + 4.0, card.w - 12.0, 20.0);
+            if cfg.close_button {
+                let close = head.cut_right(18.0).center(16.0, 16.0);
+                ui.p.icon(g::CLOSE, close, 11.0, c.dim);
+            }
+            if cfg.profile_badge {
+                let badge_w = ui.p.measure(profile, 9.5, 600) + 22.0;
+                let badge = head.cut_right(badge_w).center(badge_w, 15.0);
+                ui.p.fill(badge, 7.5, c.card);
+                ui.p.circle(badge.x + 8.0, badge.cy(), 4.0, c.accent.alpha(0.5));
+                ui.text(profile, rect(badge.x + 15.0, badge.y + 1.0, badge.w - 17.0, 13.0), 9.5, 600, c.dim);
+                head.cut_right(4.0);
+            }
+            ui.text(&format!("{} {}", tr("Window"), n + 1), head, 11.0, 600, c.text);
+            let shot = rect(card.x + 6.0, card.y + 26.0, card.w - 12.0, card.h - 34.0);
+            ui.p.fill_gradient(shot, 8.0, &[(0.0, c.accent.alpha(0.30)), (1.0, c.solid)], true);
+            x += w + 8.0;
         }
     }
 
@@ -276,6 +375,21 @@ impl List<'_, '_, '_> {
         if let Some(r) = self.card(title, sub, 44.0) {
             self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act);
         }
+    }
+    /// A background icon and whether it stands on the bar.
+    fn tray_row(&mut self, icon: usize, title: &str, sub: &str, on: bool, act: Act) {
+        let r = self.a.cut_top(62.0).inset(0.0, 3.0);
+        if self.dry {
+            return;
+        }
+        let c = self.ui.c;
+        self.ui.p.fill(r, ROW_RADIUS, c.card);
+        self.ui.picture(&IconRef::File(format!("tray:{icon}")), rect(r.x + ROW_PAD, r.cy() - 11.0, 22.0, 22.0));
+        let x = r.x + ROW_PAD + 34.0;
+        let w = r.right() - ROW_PAD - 44.0 - 14.0 - x;
+        self.ui.text(title, rect(x, r.y + 9.0, w, 20.0), 13.5, 400, c.text);
+        self.ui.text(sub, rect(x, r.y + 29.0, w, 18.0), 12.0, 400, c.faint);
+        self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act);
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
@@ -289,10 +403,27 @@ impl List<'_, '_, '_> {
         self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
+        self.button_kind(title, sub, label, Kind::Normal, act);
+    }
+    /// The one obvious next step on the row, in the accent colour.
+    fn button_primary(&mut self, title: &str, sub: &str, label: &str, act: Act) {
+        self.button_kind(title, sub, label, Kind::Primary, act);
+    }
+    fn button_kind(&mut self, title: &str, sub: &str, label: &str, kind: Kind, act: Act) {
         let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
         if let Some(q) = self.row(title, sub, w) {
-            self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act).detail =
+            self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, kind, act).detail =
                 [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
+        }
+    }
+    /// A button that cannot be pressed yet: drawn dim, with no spot, so
+    /// neither pointer nor keyboard can reach it. The row text says why.
+    fn button_off(&mut self, title: &str, sub: &str, label: &str) {
+        let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        if let Some(q) = self.row(title, sub, w) {
+            let r = rect(q.right() - w, q.cy() - 16.0, w, 32.0);
+            self.ui.p.fill(r, 14.0, self.ui.c.track.alpha(0.45));
+            self.ui.center(label, r.inset(8.0, 0.0), 13.0, 600, self.ui.c.faint);
         }
     }
     fn field(&mut self, title: &str, sub: &str, f: Field, hint: &str) {
@@ -322,7 +453,8 @@ macro_rules! picks {
 
 pub fn island_name(i: Island) -> &'static str {
     match i {
-        Island::Status => tr("Clock and status"),
+        Island::Status => tr("Status"),
+        Island::Clock => tr("Clock island"),
         Island::Pill => tr("Pill"),
         Island::Apps => tr("Apps"),
         Island::Memory => tr("Memory"),
@@ -348,9 +480,18 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, "24 h" => Clock::H24, "12 h" => Clock::H12));
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section(tr("Clock island"));
-            l.toggle(tr("Show the date"), tr("Beside the time on the bar"), cfg.clock.show_date, |c| c.clock.show_date ^= true);
+            l.pick(
+                tr("Date format"),
+                tr("Beside the time on the bar"),
+                picks!(cfg.clock.date_format, clock.date_format; "Sat 26 Dec" => DateFormat::Weekday, "26 Dec" => DateFormat::DayMonth, "2026-12-26" => DateFormat::Iso, tr("Off") => DateFormat::Off),
+            );
             l.toggle(tr("Show seconds"), "", cfg.clock.show_seconds, |c| c.clock.show_seconds ^= true);
-            l.field(tr("World clock cities"), tr("Comma separated, like Dubai, London, New York. Add an offset for other places: Home|UTC+04:00"), Field::World, "Dubai, London");
+            l.field(
+                tr("World clock cities"),
+                tr("Up to 2 extra time zones on the calendar card, comma separated, like Karachi, London. Add an offset for other places: Home|UTC+04:00"),
+                Field::World,
+                "Dubai, London",
+            );
             l.toggle(tr("Stopwatch"), tr("On the calendar card"), cfg.clock.stopwatch, |c| c.clock.stopwatch ^= true);
             l.toggle(tr("Notifications summary"), tr("On the calendar card"), cfg.clock.notifications, |c| c.clock.notifications ^= true);
             l.section("Windows");
@@ -397,20 +538,110 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
+            l.section(tr("Panels"));
+            l.toggle(tr("Floating panels"), tr("Panels stand beside the bar; the islands do not move or grow"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
-                l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
+                // The clock can go, but then no time stands on the bar.
+                let sub = if i == Island::Clock { tr("Switching it off hides the time") } else { "" };
+                l.switch(island_name(i), sub, on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
             }
+            l.pick(
+                tr("Disk island shows"),
+                tr("On the bar; the panel always shows free space"),
+                picks!(cfg.bar.disk_show, bar.disk_show; tr("Free space") => DiskShow::Free, tr("Busy") => DiskShow::Busy),
+            );
             l.section(tr("Apps"));
+            l.toggle(tr("Only open apps on this screen"), tr("Each bar shows the apps with windows on its screen. Pinned apps stay on every bar"), cfg.bar.apps_per_screen, |c| {
+                c.bar.apps_per_screen ^= true
+            });
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
+            {
+                let sub = format!("{} · {}", cfg.bar.icon_size, tr("16 to 32. The bar makes room for bigger icons"));
+                if let Some(q) = l.row(tr("App icon size"), &sub, 230.0) {
+                    let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
+                    l.ui.slider(r, (cfg.bar.icon_px() - 16.0) / 16.0, None, tr("App icon size"), Slide::IconSize);
+                }
+            }
+            l.toggle(tr("Middle click closes the app"), tr("Off: middle click opens a new window. On: it closes all the app's windows"), cfg.bar.middle_click_closes, |c| {
+                c.bar.middle_click_closes ^= true
+            });
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
             l.toggle(tr("Show desktop corner"), tr("The thin line in the far corner of the bar's edge"), cfg.bar.show_desktop, |c| c.bar.show_desktop ^= true);
+            l.button(tr("Test show desktop"), tr("Minimises everything; do it again to bring everything back"), tr("Test"), Act::ShowDesktop);
             for id in &cfg.bar.hidden_apps {
                 let k = id.clone();
                 l.button(&st.app_name(id), tr("Hidden from the bar"), tr("Show again"), Act::Set(Rc::new(move |c| c.bar.hidden_apps.retain(|x| *x != k))));
             }
+            l.section(tr("Tray icons"));
+            l.note(tr("Pinned background icons stand on the bar, in the status island. Pin them here, or with Pin icons in quick settings."));
+            let here: Vec<usize> = st.tray.iter().enumerate().filter(|(_, i)| !i.hidden && !i.of_windows() && i.image.is_some()).map(|(i, _)| i).collect();
+            for i in &here {
+                let t = &st.tray[*i];
+                let key = t.key();
+                let on = ledge_core::tray_pins::is_pinned(&cfg.bar.tray_pins, &key);
+                let title = if t.tip.is_empty() { st.app_name(&t.owner) } else { t.tip.split(['\r', '\n']).next().unwrap_or("").to_string() };
+                let sub = if on { tr("Pinned to the bar") } else { tr("In the background") };
+                l.tray_row(
+                    *i,
+                    &title,
+                    sub,
+                    on,
+                    Act::Set(Rc::new(move |c| {
+                        ledge_core::tray_pins::toggle(&mut c.bar.tray_pins, &key);
+                    })),
+                );
+            }
+            // Pins whose program is not running: they come back with it,
+            // and can be let go here.
+            let keys: Vec<String> = st.tray.iter().map(|i| i.key()).collect();
+            for key in &cfg.bar.tray_pins {
+                if keys.contains(key) {
+                    continue;
+                }
+                let name = ledge_core::tray_pins::describe(key);
+                let title = if name.is_empty() { tr("Pinned icon").to_string() } else { name };
+                let k = key.clone();
+                l.button(&title, tr("Not in the background right now"), tr("Unpin"), Act::Set(Rc::new(move |c| c.bar.tray_pins.retain(|x| *x != k))));
+            }
+            if here.is_empty() && cfg.bar.tray_pins.is_empty() {
+                l.note(tr("No background icons right now."));
+            }
+        }
+        Page::Windows => {
+            l.preview_strip();
+            l.section(tr("Previews"));
+            l.pick(
+                tr("Preview size"),
+                tr("How big each window card is when you point at an app"),
+                picks!(cfg.windows.preview_size, windows.preview_size; "S" => PreviewSize::Small, "M" => PreviewSize::Medium, "L" => PreviewSize::Large),
+            );
+            {
+                let sub = format!("{} ms · {}", cfg.windows.hover_delay(), tr("How long you point at an app before its windows show"));
+                if let Some(q) = l.row(tr("Hover delay"), &sub, 230.0) {
+                    let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
+                    l.ui.slider(r, cfg.windows.hover_delay() as f32 / 1000.0, None, tr("Hover delay"), Slide::HoverDelay);
+                }
+            }
+            l.pick(
+                tr("Compact list limit"),
+                tr("More windows than this, and previews become a list of rows instead of cards"),
+                picks!(cfg.windows.compact_limit, windows.compact_limit; "4" => 4, "8" => 8, "12" => 12, tr("Never") => 0),
+            );
+            l.section(tr("Profiles"));
+            l.toggle(tr("Group by profile"), tr("Preview cards stand under their browser profile"), cfg.windows.group_by_profile, |c| c.windows.group_by_profile ^= true);
+            l.toggle(tr("Profile badge"), tr("The profile picture on bar icons and preview cards"), cfg.windows.profile_badge, |c| c.windows.profile_badge ^= true);
+            // The key lives under [windows], as it always has; only
+            // the row moved here from the Bar page.
+            l.pick(
+                tr("Browser icons"),
+                tr("For Chrome, Edge and Brave"),
+                picks!(cfg.windows.browser_icons, windows.browser_icons; tr("One icon per browser") => BrowserIcons::PerBrowser, tr("One icon per profile") => BrowserIcons::PerProfile),
+            );
+            l.section(tr("Cards"));
+            l.toggle(tr("Close button"), tr("On each preview card. Middle click on a card closes its window either way"), cfg.windows.close_button, |c| c.windows.close_button ^= true);
         }
         Page::Home => {
             l.section(tr("What the pill opens"));
@@ -432,8 +663,10 @@ fn rows(l: &mut List, p: Page) {
             );
             l.toggle(tr("Find files"), tr("Uses the index Windows already keeps"), cfg.search.files, |c| c.search.files ^= true);
             l.section(tr("Start"));
-            l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
-            l.button(tr("Clear recent files"), tr("Removes the shortcuts Windows keeps; your files stay"), tr("Clear"), Act::ClearRecent);
+            l.toggle(tr("Recent files, apps and projects"), tr("In Start. Turning it off clears them and stops collecting; pinned files stay, hidden, until you unpin them"), cfg.search.recent, |c| {
+                c.search.recent ^= true
+            });
+            l.button(tr("Clear recent files"), tr("Removes the shortcuts Windows keeps, except pinned files; your files stay"), tr("Clear"), Act::ClearRecent);
             l.toggle(tr("Show all apps"), tr("Without them only the pinned ones; search still finds everything"), cfg.search.all_apps, |c| c.search.all_apps ^= true);
             l.section(tr("Good to know"));
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));
@@ -493,6 +726,296 @@ fn rows(l: &mut List, p: Page) {
             }
             l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
         }
+        Page::Agents => {
+            l.section(tr("Coding agents"));
+            l.note(tr("Ledge watches Claude Code, OpenCode and Antigravity through the files they write on this PC. No port is opened and nothing is sent anywhere. Who is working, who needs you and who is done shows in the pill and the assistant overview."));
+            // Who is doing what, grouped by project, with how long the
+            // current phase has lasted.
+            {
+                let now = ledge_platform::util::now();
+                let groups = st.agents.as_deref().map(|v| ledge_core::agents::grouped(v, now)).unwrap_or_default();
+                if groups.is_empty() {
+                    l.row(tr("No coding agent working now"), "", 0.0);
+                } else {
+                    let mut shown = 0;
+                    for (project, rows) in &groups {
+                        if shown >= 6 {
+                            break;
+                        }
+                        l.row(project, "", 0.0);
+                        for a in rows {
+                            if shown >= 6 {
+                                break;
+                            }
+                            shown += 1;
+                            let elapsed = if a.since > 0 { format!(" · {}", ledge_core::date::span(now - a.since)) } else { String::new() };
+                            l.row(&format!("{} · {}", a.source_name(), a.title), &format!("{}{elapsed}", doing(a.phase_now(now))), 0.0);
+                        }
+                    }
+                }
+            }
+            // Detection is read-only: files, folders and PATH existence,
+            // never running the program. Needs repair means a Ledge entry
+            // points at an old ledge.exe; reconnecting rewrites it.
+            use ledge_core::hooks::Detect;
+            match st.claude_detect {
+                Detect::NotFound => {
+                    l.row("Claude Code", tr("Not found on this PC"), 0.0);
+                }
+                Detect::Found => {
+                    l.button("Claude Code", tr("Found, not connected. Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
+                }
+                Detect::Connected => {
+                    l.row("Claude Code", tr("Connected: limits update while you use it"), 0.0);
+                }
+                Detect::NeedsRepair => {
+                    l.button("Claude Code", tr("Needs repair: it points to an old Ledge. Repair connects this copy"), tr("Repair"), Act::ClaudeSetup);
+                }
+            }
+            for (tool, detect) in [(ledge_core::hooks::Tool::OpenCode, st.opencode_detect), (ledge_core::hooks::Tool::Antigravity, st.antigravity_detect)] {
+                let status = crate::install::hook_status(tool);
+                // OpenCode detection, read-only: detected or not, with
+                // its version and path when found (from its package.json
+                // and install places; it is never run to ask), and the
+                // official install page when it is not.
+                if tool == ledge_core::hooks::Tool::OpenCode {
+                    match &st.opencode_info {
+                        Some(info) => {
+                            let version = info.version.as_deref().unwrap_or_else(|| tr("unknown"));
+                            l.row(tr("OpenCode detected"), &format!("{} {version} · {}", tr("version"), info.path), 0.0);
+                        }
+                        None => {
+                            l.button(tr("Get OpenCode"), tr("OpenCode not detected on this PC. Official install page"), tr("Open"), Act::Url(ledge_core::router::OPENCODE_INSTALL_URL.into()));
+                        }
+                    }
+                }
+                match detect {
+                    Detect::NotFound => {
+                        if tool != ledge_core::hooks::Tool::OpenCode {
+                            l.row(tool.name(), tr("Not found on this PC"), 0.0);
+                        }
+                    }
+                    Detect::Found => {
+                        l.button(tool.name(), tr("Found, not connected. Connect shows the exact change first"), tr("Connect"), Act::HookPreview(tool.id(), true));
+                    }
+                    Detect::Connected => {
+                        let sub = match &status {
+                            Some(s) => format!("{} · {}", tr("Connected"), s),
+                            None => tr("Connected: it reports here while it works").into(),
+                        };
+                        l.button(tool.name(), &sub, tr("Disconnect"), Act::HookPreview(tool.id(), false));
+                    }
+                    Detect::NeedsRepair => {
+                        l.button(tool.name(), tr("Needs repair: it points to an old Ledge. Repair shows the exact change first"), tr("Repair"), Act::HookPreview(tool.id(), true));
+                    }
+                }
+                if let Some((id, connect, diff)) = &st.hook_preview {
+                    if *id == tool.id() {
+                        l.note(diff);
+                        l.button(
+                            if *connect { tr("Apply this change?") } else { tr("Remove Ledge's entry?") },
+                            tr("The file is backed up first. Nothing else in it changes"),
+                            tr("Apply"),
+                            Act::HookApply(tool.id(), *connect),
+                        );
+                        l.button(tr("Keep it as it is"), "", tr("Cancel"), Act::HookCancel);
+                    }
+                }
+            }
+            l.section(tr("Alert me when"));
+            l.note(tr("A toast in the pill when a connected tool changes phase. T3 Code follows the Agents choice under Notifications."));
+            l.toggle(tr("Needs approval"), tr("It waits for your permission"), cfg.alerts.agent_approval, |c| c.alerts.agent_approval ^= true);
+            l.toggle(tr("Has a question"), tr("It waits for your answer"), cfg.alerts.agent_question, |c| c.alerts.agent_question ^= true);
+            l.toggle(tr("Stops with an error"), "", cfg.alerts.agent_failed, |c| c.alerts.agent_failed ^= true);
+            l.toggle(tr("Finished"), tr("Off: finished work only shows in the pill for a few seconds"), cfg.alerts.agent_done, |c| c.alerts.agent_done ^= true);
+            // 9Router (design section 6): off by default, honest limits and
+            // the three confirmations before it is started or asked,
+            // loopback only on the fixed port, no key or provider token
+            // ever stored, Antigravity never routed, Claude Code untouched.
+            // Toggle on -> check/install options -> consent -> start ->
+            // models -> diff -> apply. Toggle off -> restore + stop ours.
+            l.section("9Router");
+            {
+                let r = &st.router;
+                use ledge_core::router::Phase;
+                // The toggle is the whole control: on checks, offers the
+                // install options when missing, asks the consent checklist
+                // the first time, then starts 9Router on 127.0.0.1 and
+                // lists its models. Off stops only the server Ledge
+                // started and puts back the previous config.
+                let sub = match r.phase {
+                    Phase::Off => tr("Off. Nothing runs and nothing is asked until you turn it on"),
+                    Phase::Checking => tr("Looking on this PC…"),
+                    Phase::NotInstalled => tr("On, but 9Router is not installed. Ledge will not install it for you"),
+                    Phase::Blocked => tr("On, but this 9Router cannot be used. See below"),
+                    Phase::NeedsConsent => tr("On. Confirm the three points below before Ledge starts it"),
+                    Phase::Starting => tr("Starting on 127.0.0.1 and fetching its models…"),
+                    Phase::Ready => tr("Running on 127.0.0.1. Its usable models are below"),
+                    Phase::Failed => tr("On, but something failed. See below"),
+                };
+                l.switch("9Router", sub, r.on, Act::RouterToggle);
+                // What is already applied, each with its own Restore.
+                // OpenCode is the design flow (6.2); the assistant is an
+                // optional extra. Turning the toggle off restores both.
+                if let Some(model) = &st.router.opencode_model {
+                    l.row(tr("OpenCode uses 9Router"), &format!("{} {model} · 127.0.0.1:{}", tr("Model:"), ledge_core::router::DEFAULT_PORT), 0.0);
+                    l.button(
+                        tr("Restore OpenCode provider"),
+                        if cfg.agent.router_opencode_prev.is_some() {
+                            tr("Puts back the provider.9router from before Ledge applied its own")
+                        } else {
+                            tr("Removes provider.9router from opencode.json")
+                        },
+                        tr("Restore"),
+                        Act::RouterRestoreOpenCode,
+                    );
+                }
+                if cfg.agent.router_on {
+                    l.row(tr("Ledge assistant uses 9Router"), &format!("{} {} · {}", tr("The assistant uses 9Router on this PC:"), cfg.agent.url(), cfg.agent.model_name()), 0.0);
+                    if cfg.agent.router_prev.is_some() {
+                        l.button(tr("Restore previous provider"), tr("Puts back the provider, endpoint and model from before 9Router"), tr("Restore"), Act::RouterRestoreAssistant);
+                    }
+                }
+                if r.on {
+                    // Where it is and its version, whenever that is known.
+                    if let Some(found) = &r.found {
+                        if found.installed {
+                            let version = found.version.map(ledge_core::router::version_text).unwrap_or_else(|| tr("unknown").into());
+                            l.row("9Router", &format!("{} · {} {} · 127.0.0.1:{}", found.path, tr("version"), version, ledge_core::router::DEFAULT_PORT), 0.0);
+                        }
+                    }
+                    // The install options, shared by missing and blocked:
+                    // the official repository, and the command to copy.
+                    // Copy or link only; Ledge never installs it.
+                    let install_options = |l: &mut List| {
+                        l.button(tr("Get 9Router"), "github.com/decolua/9router", tr("Open"), Act::Url(ledge_core::router::INSTALL_URL.into()));
+                        l.button(
+                            ledge_core::router::INSTALL_COMMAND,
+                            tr("Copy this and run it in your own terminal. Ledge does not install it"),
+                            if r.copied_install { tr("Copied") } else { tr("Copy") },
+                            Act::RouterCopyInstall,
+                        );
+                        l.button(tr("Look again"), tr("After installing or updating it yourself"), tr("Check"), Act::RouterCheck);
+                    };
+                    match r.phase {
+                        Phase::Off => {
+                            l.button(tr("Look again"), "", tr("Check"), Act::RouterCheck);
+                        }
+                        Phase::Checking => {
+                            l.row("9Router", tr("Looking on this PC…"), 0.0);
+                        }
+                        Phase::NotInstalled => {
+                            if let Some(found) = &r.found {
+                                if !found.installed && !found.path.is_empty() {
+                                    l.note(&format!("{} {}", tr("Only its config folder was found:"), found.path));
+                                }
+                            }
+                            l.note(tr("9Router is not installed on this PC. Ledge looked in PATH, the usual install places and its config folders. Install it yourself from the official repository, then look again."));
+                            install_options(l);
+                        }
+                        Phase::Blocked => {
+                            match r.found.as_ref().and_then(|f| f.version) {
+                                None => l.note(tr("Ledge could not read its version, so it will not use it. Run 9router --version yourself; Ledge needs 0.5.6 or newer.")),
+                                Some(_) => l.note(&format!(
+                                    "{} {} {}.",
+                                    tr("This 9Router is too old. Ledge needs version"),
+                                    ledge_core::router::version_text(ledge_core::router::MIN_VERSION),
+                                    tr("or newer; update it, then check again")
+                                )),
+                            }
+                            install_options(l);
+                        }
+                        Phase::NeedsConsent => {
+                            // Honest limits first (design 6.1), then the
+                            // three confirmations. Agree stays disabled
+                            // until every one of them is confirmed, and
+                            // nothing is started or asked before it.
+                            l.note(tr("Honest limits: free tiers change and have quotas; nothing is guaranteed. Your code and prompts go to whichever provider 9Router picks. Some routes reuse subscription logins, which may break a provider's terms and risk the account. 9Router had serious security flaws in 2026, including unauthenticated access and remote code execution, so keep it updated and on this PC only."));
+                            l.note(tr("Consent: Ledge would ask 9Router on this PC only (127.0.0.1:20128) for its model list, using your key from the NINEROUTER_KEY environment variable, read only for that request and never stored. Then it shows the exact opencode.json change before applying it. Ledge never reads or stores provider tokens; keys stay inside 9Router. Antigravity is never routed through it, and Claude Code is left untouched."));
+                            l.switch(tr("Dashboard password changed"), tr("I changed the 9Router dashboard password from the default"), r.consent.password_changed, Act::RouterConfirm(0));
+                            l.switch(tr("Listening on 127.0.0.1 only"), tr("9Router is not reachable from other computers"), r.consent.loopback_only, Act::RouterConfirm(1));
+                            l.switch(tr("Not exposed by a tunnel"), tr("No tunnel or port forwarding reaches 9Router"), r.consent.no_tunnel, Act::RouterConfirm(2));
+                            if r.consent.all() {
+                                l.button(tr("I agree, start 9Router"), tr("Starts it on 127.0.0.1:20128 and asks for its model list, nothing else"), tr("Agree"), Act::RouterConsent);
+                            } else {
+                                l.button_off(tr("I agree, start 9Router"), tr("Confirm all three points above first"), tr("Agree"));
+                            }
+                            l.button(tr("Not now"), tr("Turns 9Router off again. Nothing was started"), tr("Off"), Act::RouterToggle);
+                        }
+                        Phase::Starting => {
+                            l.row(tr("Starting 9Router"), tr("Waiting for it to answer on 127.0.0.1:20128, then fetching its models…"), 0.0);
+                        }
+                        Phase::Ready | Phase::Failed => {
+                            // Whose server is answering, so turning off is
+                            // never a surprise: only Ledge's own is stopped.
+                            match (r.server_running, r.server_pid) {
+                                (true, Some(pid)) => {
+                                    l.row(tr("9Router is running"), &format!("{} · pid {pid} · 127.0.0.1:{}", tr("Started by Ledge"), ledge_core::router::DEFAULT_PORT), 0.0);
+                                }
+                                (true, None) => {
+                                    l.row(tr("9Router is running"), &format!("{} · 127.0.0.1:{}", tr("Started by you, so Ledge will not stop it"), ledge_core::router::DEFAULT_PORT), 0.0);
+                                }
+                                (false, _) => {
+                                    l.row(tr("9Router is not running"), tr("It did not start, or it stopped"), 0.0);
+                                }
+                            }
+                            if !r.error.is_empty() {
+                                // The missing-key message is translated;
+                                // anything 9Router itself said is as-is.
+                                if r.error == ledge_core::router::KEY_MISSING {
+                                    l.note(tr("Set the NINEROUTER_KEY environment variable to your 9Router key, then try again. Ledge reads it only for this request and never stores it."));
+                                } else {
+                                    l.note(&r.error);
+                                }
+                                l.button(tr("Try again"), tr("Starts 9Router if needed and asks 127.0.0.1:20128 for the model list again"), tr("Retry"), Act::RouterRetry);
+                                l.button(tr("Look again"), "", tr("Check"), Act::RouterCheck);
+                            }
+                            if !r.models.is_empty() {
+                                l.row(tr("Available models"), tr("Usable models from 9Router. Choose one to see the exact change"), 0.0);
+                            }
+                            let applied = r.opencode_model.clone().or_else(|| cfg.agent.router_on.then(|| cfg.agent.model_name()));
+                            for model in r.models.iter().take(20) {
+                                let state = ledge_core::router::model_state(model, r.chosen.as_deref(), applied.as_deref());
+                                let state = match state {
+                                    ledge_core::router::ModelState::Usable => tr("Usable"),
+                                    ledge_core::router::ModelState::Chosen => tr("Chosen"),
+                                    ledge_core::router::ModelState::InUse => tr("In use"),
+                                    ledge_core::router::ModelState::NotUsable => tr("Not usable"),
+                                };
+                                let kind = if ledge_core::router::is_opencode_free(model) {
+                                    tr("OpenCode free model")
+                                } else if ledge_core::router::is_free_model(model) {
+                                    tr("Free model")
+                                } else {
+                                    ""
+                                };
+                                let sub = if kind.is_empty() { state.into() } else { format!("{state} · {kind}") };
+                                l.button(model, &sub, tr("Choose"), Act::RouterModel(model.clone()));
+                            }
+                            if let Some(model) = &r.chosen {
+                                // The design flow first, clearly labelled.
+                                l.row(tr("Use in OpenCode"), tr("Writes provider.9router into opencode.json, as shown below"), 0.0);
+                                match &r.opencode_preview {
+                                    Ok(preview) => {
+                                        l.note(preview);
+                                        l.button(tr("Apply to OpenCode?"), tr("The file is backed up first; Restore puts the previous provider back"), tr("Apply"), Act::RouterApplyOpenCode);
+                                    }
+                                    Err(e) => {
+                                        l.note(e);
+                                        l.note(tr("Ledge will not change a file it cannot read. Fix opencode.json, then choose the model again."));
+                                    }
+                                }
+                                // The optional extra, labelled as its own thing.
+                                l.row(tr("Use in the Ledge assistant (optional)"), tr("Points only Ledge's own assistant at 9Router; OpenCode and Claude Code do not change"), 0.0);
+                                l.note(&ledge_core::router::diff(&cfg.agent, model));
+                                l.button(tr("Apply to the assistant?"), tr("The settings file is backed up first; Restore puts the old provider back"), tr("Apply"), Act::RouterApplyAssistant);
+                            }
+                            l.note(tr("Turning 9Router off stops the server Ledge started and puts back the previous OpenCode and assistant config."));
+                        }
+                    }
+                }
+            }
+        }
         Page::Ai => {
             l.section(tr("Assistant"));
             l.toggle(tr("Assistant"), tr("Chat and voice with a model you choose. Off means nothing is sent anywhere"), cfg.agent.enabled, |c| c.agent.enabled ^= true);
@@ -551,8 +1074,9 @@ fn rows(l: &mut List, p: Page) {
             );
             l.pick(
                 tr("Language"),
-                tr("For listening and replies. Roman Urdu is Urdu in Latin letters"),
+                tr("Auto follows how you write and speak. Roman Urdu is Urdu in Latin letters"),
                 &[
+                    (tr("Auto"), cfg.agent.lang == ledge_core::agent::Lang::Auto, Rc::new(|c: &mut Config| c.agent.lang = ledge_core::agent::Lang::Auto) as Change),
                     ("English", cfg.agent.lang == ledge_core::agent::Lang::English, Rc::new(|c: &mut Config| c.agent.lang = ledge_core::agent::Lang::English) as Change),
                     ("Roman Urdu", cfg.agent.lang == ledge_core::agent::Lang::RomanUrdu, Rc::new(|c: &mut Config| c.agent.lang = ledge_core::agent::Lang::RomanUrdu) as Change),
                     ("اردو", cfg.agent.lang == ledge_core::agent::Lang::Urdu, Rc::new(|c: &mut Config| c.agent.lang = ledge_core::agent::Lang::Urdu) as Change),
@@ -560,11 +1084,33 @@ fn rows(l: &mut List, p: Page) {
                 ],
             );
             l.toggle(tr("Speak replies aloud"), tr("The assistant answers with its voice, in the language above"), cfg.agent.speak_replies, |c| c.agent.speak_replies ^= true);
+            // The engine pickers fill the command fields under them; the
+            // fields stay editable, and Custom keeps what is already there.
+            l.pick(
+                tr("Speech-to-text engine"),
+                tr("The provider, whisper.cpp tiny, base or small on this PC, or a custom command"),
+                &[
+                    (tr("Provider"), cfg.agent.stt_engine == SttEngine::Provider, Rc::new(|c: &mut Config| c.agent.set_stt_engine(SttEngine::Provider)) as Change),
+                    ("Tiny", cfg.agent.stt_engine == SttEngine::WhisperTiny, Rc::new(|c: &mut Config| c.agent.set_stt_engine(SttEngine::WhisperTiny)) as Change),
+                    ("Base", cfg.agent.stt_engine == SttEngine::WhisperBase, Rc::new(|c: &mut Config| c.agent.set_stt_engine(SttEngine::WhisperBase)) as Change),
+                    ("Small", cfg.agent.stt_engine == SttEngine::WhisperSmall, Rc::new(|c: &mut Config| c.agent.set_stt_engine(SttEngine::WhisperSmall)) as Change),
+                    (tr("Custom"), cfg.agent.stt_engine == SttEngine::Custom, Rc::new(|c: &mut Config| c.agent.set_stt_engine(SttEngine::Custom)) as Change),
+                ],
+            );
             l.field(
                 tr("Local speech-to-text"),
                 tr("whisper.cpp small multilingual: fast, small, Urdu Hindi English. Empty uses the provider. Use {file} and {lang}"),
                 Field::AgentStt,
                 "whisper-cli -m ggml-small-q5_1.bin -l {lang} -f {file}",
+            );
+            l.pick(
+                tr("Text-to-speech engine"),
+                tr("The Windows voice, Kokoro-82M on this PC, or a custom command"),
+                &[
+                    ("Windows", cfg.agent.tts_engine == TtsEngine::Windows, Rc::new(|c: &mut Config| c.agent.set_tts_engine(TtsEngine::Windows)) as Change),
+                    ("Kokoro-82M", cfg.agent.tts_engine == TtsEngine::Kokoro, Rc::new(|c: &mut Config| c.agent.set_tts_engine(TtsEngine::Kokoro)) as Change),
+                    (tr("Custom"), cfg.agent.tts_engine == TtsEngine::Custom, Rc::new(|c: &mut Config| c.agent.set_tts_engine(TtsEngine::Custom)) as Change),
+                ],
             );
             l.field(
                 tr("Local text-to-speech"),
@@ -572,6 +1118,17 @@ fn rows(l: &mut List, p: Page) {
                 Field::AgentTts,
                 "sherpa-onnx-offline-tts --text={text}",
             );
+            // Known Windows voices by language, short name on the segment,
+            // full name in the settings. One Windows does not have falls
+            // back to a voice for the reply's language when speaking.
+            {
+                let mut voices: Vec<Pick> = vec![(tr("Auto"), cfg.agent.voice_name.is_empty(), Rc::new(|c: &mut Config| c.agent.voice_name.clear()) as Change)];
+                for (name, _) in ledge_core::agent::WINDOWS_VOICES {
+                    let short = name.strip_prefix("Microsoft ").unwrap_or(name);
+                    voices.push((short, cfg.agent.voice_name == *name, Rc::new(move |c: &mut Config| c.agent.voice_name = name.to_string()) as Change));
+                }
+                l.pick(tr("Voice"), tr("The Windows voice by name, when Windows has it. Auto follows the language"), &voices);
+            }
             l.button("whisper.cpp", tr("Small multilingual model for listening on this PC"), tr("Open"), Act::Url("https://github.com/ggml-org/whisper.cpp".into()));
             l.button("Kokoro-82M", tr("Small fast voice model for speaking on this PC"), tr("Open"), Act::Url("https://huggingface.co/hexgrad/Kokoro-82M".into()));
             l.note(tr("With a local speech-to-text program, your voice never leaves this PC, in every mode. Without one, voice needs a provider that turns speech into text (OpenAI or a custom endpoint); tap-to-talk sends only what you record. Nothing is stored on this PC."));
@@ -592,150 +1149,6 @@ fn rows(l: &mut List, p: Page) {
             l.field(tr("Approved folders"), tr("Separated by ; Empty means Documents, Desktop and Downloads"), Field::AgentFolders, "C:\\Users\\You\\Documents");
             l.toggle(tr("May run commands"), tr("One program with arguments, never a shell string. Shells ask in both modes"), cfg.agent.allow_commands, |c| c.agent.allow_commands ^= true);
             l.note(tr("Deleting, sending, paying and installing are never allowed, in either mode. The agent is part of Ledge itself; there is no separate program."));
-            l.section(tr("Coding agents"));
-            l.note(tr("Ledge watches Claude Code, OpenCode and Antigravity through the files they write on this PC. No port is opened and nothing is sent anywhere. Who is working, who needs you and who is done shows in the pill and the assistant overview."));
-            // Who is doing what, grouped by project, with how long the
-            // current phase has lasted.
-            {
-                let now = ledge_platform::util::now();
-                let groups = st.agents.as_deref().map(|v| ledge_core::agents::grouped(v, now)).unwrap_or_default();
-                if groups.is_empty() {
-                    l.row(tr("No coding agent working now"), "", 0.0);
-                } else {
-                    let mut shown = 0;
-                    for (project, rows) in &groups {
-                        if shown >= 6 {
-                            break;
-                        }
-                        l.row(project, "", 0.0);
-                        for a in rows {
-                            if shown >= 6 {
-                                break;
-                            }
-                            shown += 1;
-                            let elapsed = if a.since > 0 { format!(" · {}", ledge_core::date::span(now - a.since)) } else { String::new() };
-                            l.row(&format!("{} · {}", a.source_name(), a.title), &format!("{}{elapsed}", doing(a.phase_now(now))), 0.0);
-                        }
-                    }
-                }
-            }
-            // Detection is read-only: files, folders and PATH existence,
-            // never running the program. Needs repair means a Ledge entry
-            // points at an old ledge.exe; reconnecting rewrites it.
-            use ledge_core::hooks::Detect;
-            match st.claude_detect {
-                Detect::NotFound => {
-                    l.row("Claude Code", tr("Not found on this PC"), 0.0);
-                }
-                Detect::Found => {
-                    l.button("Claude Code", tr("Found, not connected. Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
-                }
-                Detect::Connected => {
-                    l.row("Claude Code", tr("Connected: limits update while you use it"), 0.0);
-                }
-                Detect::NeedsRepair => {
-                    l.button("Claude Code", tr("Needs repair: it points to an old Ledge. Repair connects this copy"), tr("Repair"), Act::ClaudeSetup);
-                }
-            }
-            for (tool, detect) in [(ledge_core::hooks::Tool::OpenCode, st.opencode_detect), (ledge_core::hooks::Tool::Antigravity, st.antigravity_detect)] {
-                let status = crate::install::hook_status(tool);
-                match detect {
-                    Detect::NotFound => {
-                        l.row(tool.name(), tr("Not found on this PC"), 0.0);
-                    }
-                    Detect::Found => {
-                        l.button(tool.name(), tr("Found, not connected. Connect shows the exact change first"), tr("Connect"), Act::HookPreview(tool.id(), true));
-                    }
-                    Detect::Connected => {
-                        let sub = match &status {
-                            Some(s) => format!("{} · {}", tr("Connected"), s),
-                            None => tr("Connected: it reports here while it works").into(),
-                        };
-                        l.button(tool.name(), &sub, tr("Disconnect"), Act::HookPreview(tool.id(), false));
-                    }
-                    Detect::NeedsRepair => {
-                        l.button(
-                            tool.name(),
-                            tr("Needs repair: it points to an old Ledge. Repair shows the exact change first"),
-                            tr("Repair"),
-                            Act::HookPreview(tool.id(), true),
-                        );
-                    }
-                }
-                if let Some((id, connect, diff)) = &st.hook_preview {
-                    if *id == tool.id() {
-                        l.note(diff);
-                        l.button(
-                            if *connect { tr("Apply this change?") } else { tr("Remove Ledge's entry?") },
-                            tr("The file is backed up first. Nothing else in it changes"),
-                            tr("Apply"),
-                            Act::HookApply(tool.id(), *connect),
-                        );
-                        l.button(tr("Keep it as it is"), "", tr("Cancel"), Act::HookCancel);
-                    }
-                }
-            }
-            // 9Router (design section 6): off by default, consent first,
-            // loopback only, no provider token ever stored, Antigravity
-            // never routed. Check -> consent -> models -> diff -> apply.
-            l.section("9Router");
-            if cfg.agent.router_on {
-                l.row("9Router", &format!("{} {} · {}", tr("The assistant uses 9Router on this PC:"), cfg.agent.url(), cfg.agent.model_name()), 0.0);
-                if cfg.agent.router_prev.is_some() {
-                    l.button(tr("Restore previous provider"), tr("Puts back the provider, endpoint and model from before 9Router"), tr("Restore"), Act::RouterRestore);
-                }
-            }
-            {
-                let r = &st.router;
-                if r.busy {
-                    l.row("9Router", tr("Looking on this PC…"), 0.0);
-                } else if !r.checked {
-                    l.button("9Router", tr("Optional local router. Off by default; nothing runs until you ask"), tr("Check"), Act::RouterCheck);
-                } else if r.found.is_none() {
-                    l.row("9Router", tr("Not found on this PC. Ledge looked in PATH, the usual install places and its config folders"), 0.0);
-                    l.button(tr("Get 9Router"), "github.com/decolua/9router", tr("Open"), Act::Url(ledge_core::router::INSTALL_URL.into()));
-                    l.button(tr("Look again"), "", tr("Check"), Act::RouterCheck);
-                } else if let Some(found) = &r.found {
-                    let version = found.version.map(ledge_core::router::version_text).unwrap_or_else(|| tr("unknown").into());
-                    l.row("9Router", &format!("{} · {} {} · 127.0.0.1:{}", found.path, tr("version"), version, found.port), 0.0);
-                    match found.version {
-                        None => {
-                            l.note(tr("Ledge could not read its version, so it will not use it. Run 9router --version yourself; Ledge needs 0.5.6 or newer."));
-                            l.button(tr("Look again"), "", tr("Check"), Act::RouterCheck);
-                        }
-                        Some(v) if !ledge_core::router::version_ok(v) => {
-                            l.note(&format!(
-                                "{} {} {}.",
-                                tr("This 9Router is too old. Ledge needs version"),
-                                ledge_core::router::version_text(ledge_core::router::MIN_VERSION),
-                                tr("or newer; update it, then check again")
-                            ));
-                            l.button(tr("Get 9Router"), "github.com/decolua/9router", tr("Open"), Act::Url(ledge_core::router::INSTALL_URL.into()));
-                            l.button(tr("Look again"), "", tr("Check"), Act::RouterCheck);
-                        }
-                        Some(_) if !r.consented => {
-                            l.note(tr("Consent: Ledge would ask 9Router on this PC only (127.0.0.1) for its model list, then show the exact settings change before applying it. Ledge never reads or stores provider tokens; keys stay inside 9Router. Antigravity is never routed through it. Warning: 9Router itself can send your prompts to the providers you connected in it, under your accounts there."));
-                            l.button(tr("I agree, show the models"), tr("Asks 127.0.0.1 for the model list, nothing else"), tr("Agree"), Act::RouterConsent);
-                            l.button(tr("Not now"), "", tr("Cancel"), Act::RouterCancel);
-                        }
-                        Some(_) => {
-                            if !r.error.is_empty() {
-                                l.note(&r.error);
-                                l.button(tr("Try again"), tr("Asks 127.0.0.1 for the model list again"), tr("Retry"), Act::RouterConsent);
-                            }
-                            for model in r.models.iter().take(12) {
-                                let chosen = r.chosen.as_deref() == Some(model.as_str());
-                                l.button(model, if chosen { tr("Chosen") } else { "" }, tr("Choose"), Act::RouterModel(model.clone()));
-                            }
-                            if let Some(model) = &r.chosen {
-                                l.note(&ledge_core::router::diff(&cfg.agent, found.port, model));
-                                l.button(tr("Apply this change?"), tr("The settings file is backed up first; Restore puts the old provider back"), tr("Apply"), Act::RouterApply);
-                            }
-                            l.button(tr("Keep it as it is"), "", tr("Cancel"), Act::RouterCancel);
-                        }
-                    }
-                }
-            }
             l.section(tr("AI limits"));
             l.section(tr("Where the numbers come from"));
             match st.found.t3 {
@@ -842,22 +1255,65 @@ fn rows(l: &mut List, p: Page) {
             l.section(ledge_core::APP);
             let u = &st.update;
             let title = format!("{} {}", tr("Version"), Version::own());
-            let last = || u.looked.map_or(String::new(), |t| format!("{} {}", tr("looked at"), st.clock(minutes(t))));
-            match (&u.stage, u.newer()) {
-                (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Fetching the new version"), 0.0)),
-                (_, Some(r)) => l.button(&title, &tr("Ledge {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
-                (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
-                (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
-                (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
-                (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
+            // When the last check finished, failed ones included: today by
+            // the clock alone, any other day with its date.
+            let last = u.check.checked_at.map(|t| {
+                let when = if Date::of(t) == st.today() { st.clock(minutes(t)) } else { format!("{}, {}", long_date(Date::of(t)), st.clock(minutes(t))) };
+                format!("{} {when}", tr("Last checked"))
+            });
+            let with_last = |s: String| match &last {
+                Some(last) => format!("{s} · {last}"),
+                None => s,
+            };
+            let status = match u.status() {
+                UpdateStatus::NotChecked => tr("Not checked yet").to_string(),
+                UpdateStatus::Checking => with_last(tr("Checking for updates…").to_string()),
+                UpdateStatus::UpToDate => with_last(tr("Up to date").to_string()),
+                UpdateStatus::Found(v) => with_last(tr("Update found: v{}").replace("{}", &v.to_string())),
+                UpdateStatus::CheckFailed(e) => with_last(tr("Check failed: {}").replace("{}", &e)),
+                UpdateStatus::InstallFailed(e) => with_last(tr("Install failed: {}").replace("{}", &e)),
+                UpdateStatus::Installing => match u.stage {
+                    Stage::Fetching(part) => format!("{} {}%", tr("Installing update…"), (part * 100.0) as u32),
+                    _ => tr("Starting the new version").to_string(),
+                },
+            };
+            // The check button is always here and always says what it does,
+            // in every mode. While a check or an install runs it is dim,
+            // and the status line says which.
+            if u.checking() {
+                l.button_off(&title, &status, tr("Checking…"));
+            } else if u.busy() {
+                l.button_off(&title, &status, tr("Check for updates"));
+            } else if u.newer().is_some() {
+                l.button(&title, &status, tr("Check for updates"), Act::LookForUpdate);
+            } else {
+                l.button_primary(&title, &status, tr("Check for updates"), Act::LookForUpdate);
             }
+            // A version on offer gets its own row and the one obvious
+            // button: download, check and install it, signature gate and
+            // all, through the existing updater.
+            if let Some(r) = u.newer() {
+                let install_title = tr("Install Ledge v{}").replace("{}", &r.version.to_string());
+                if u.busy() {
+                    l.button_off(&install_title, tr("Downloads it, checks it, and installs it. Ledge restarts when it is ready"), tr("Installing…"));
+                } else if u.checking() {
+                    l.button_off(&install_title, tr("The check is still running"), tr("Install update"));
+                } else {
+                    l.button_primary(&install_title, tr("Downloads it, checks it, and installs it. Ledge restarts when it is ready"), tr("Install update"), Act::Update);
+                }
+            }
+            // The switch and the picker are the same setting seen two ways:
+            // on is Notify or Automatic as the picker says, off is Off.
+            l.toggle(tr("Auto-detect updates"), tr("Look for new versions by itself; the button above always works"), cfg.general.update_mode.auto_detect(), |c| {
+                c.general.update_mode = c.general.update_mode.toggled_auto_detect()
+            });
             l.pick(
                 tr("Updates"),
                 tr("Notify and install on click, install when idle, or off. Automatic never restarts during a full-screen app, an agent task, an approval or a drag"),
                 picks!(cfg.general.update_mode, general.update_mode; tr("Notify me") => UpdateMode::Notify, tr("Automatic") => UpdateMode::Auto, tr("Off") => UpdateMode::Off),
             );
             if let Some(r) = u.newer() {
-                l.button(tr("Release notes"), &r.version.to_string(), tr("See what is new"), Act::Open(What::Update));
+                l.button(tr("Release notes"), &format!("v{}", r.version), tr("See what is new"), Act::Open(What::Update));
             }
             l.button(tr("All releases"), "github.com/devxyasir/Ledge", tr("Open"), Act::Url("https://github.com/devxyasir/Ledge/releases".into()));
             l.section(tr("Developer"));
@@ -875,23 +1331,39 @@ const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "use
 fn accent(l: &mut List) {
     let st = l.ui.st;
     let cur = st.cfg.look.accent.clone();
-    let Some(q) = l.row(tr("Accent"), tr("Automatic follows the wallpaper"), 290.0) else { return };
+    let Some(q) = l.row(tr("Accent"), tr("A follows the wallpaper, W follows Windows"), 320.0) else { return };
     let c = l.ui.c;
-    let choices = ["", "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
+    // Empty follows the wallpaper, "windows" the Windows accent colour,
+    // and the rest are fixed colours.
+    let choices = ["", ledge_core::config::WINDOWS_ACCENT, "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
     let mut x = q.right();
     for hex in choices.iter().rev() {
         let r = rect(x - 28.0, q.cy() - 13.0, 26.0, 26.0);
         x -= 31.0;
-        let col = ledge_core::color::Color::parse(hex).unwrap_or(st.accent);
+        let col = match *hex {
+            "" => st.accent,
+            h if h == ledge_core::config::WINDOWS_ACCENT => st.look.accent.unwrap_or(st.accent),
+            h => ledge_core::color::Color::parse(h).unwrap_or(st.accent),
+        };
         l.ui.p.circle(r.cx(), r.cy(), 10.0, col);
-        if hex.is_empty() {
-            l.ui.center("A", r, 11.0, 600, ledge_core::color::rgb(0x101014));
+        let letter = match *hex {
+            "" => Some("A"),
+            h if h == ledge_core::config::WINDOWS_ACCENT => Some("W"),
+            _ => None,
+        };
+        if let Some(letter) = letter {
+            let ink = if col.contrast(ledge_core::color::rgb(0x101014)) >= col.contrast(ledge_core::color::Color::WHITE) { ledge_core::color::rgb(0x101014) } else { ledge_core::color::Color::WHITE };
+            l.ui.center(letter, r, 11.0, 600, ink);
         }
         if *hex == cur {
             l.ui.p.ring(r.cx(), r.cy(), 12.6, 1.8, 1.0, c.text, c.text);
         }
         let v = hex.to_string();
-        let name = if hex.is_empty() { tr("Automatic") } else { hex };
+        let name = match *hex {
+            "" => tr("Automatic"),
+            h if h == ledge_core::config::WINDOWS_ACCENT => tr("Windows accent"),
+            h => h,
+        };
         l.ui.spot(r, name, 13.0, Act::Set(Rc::new(move |c| c.look.accent = v.clone()))).role = Role::Radio(*hex == cur);
     }
 }
