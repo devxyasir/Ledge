@@ -50,7 +50,8 @@ pub fn grows_from(w: &What) -> Option<Island> {
         What::Home | What::Start | What::Code | What::Shot | What::Update => Some(Island::Pill),
         // Win+V is its own floating card; the pill keeps its size.
         What::Clips => None,
-        What::Quick(_) | What::Calendar => Some(Island::Status),
+        What::Quick(_) => Some(Island::Status),
+        What::Calendar => Some(Island::Clock),
         _ => None,
     }
 }
@@ -143,7 +144,20 @@ pub struct Overlay {
     corner_hot: bool,
     /// What the line was last painted as, so a repaint of everything else leaves it alone.
     corner_painted: Option<(bool, bool)>,
+    /// The corner is painted now, so its window is kept up and raised even
+    /// while the rest of the bar is away.
+    corner_on: bool,
+    /// Trial mode (`--try`): the Windows taskbar stays visible, so the
+    /// corner strip reaches above it (see `desktop_corner`).
+    trial: bool,
+    /// The showing window is up. Tracked so it is only shown or hidden on a
+    /// change, never on every repaint.
+    shown: bool,
     strip: Option<Strip>,
+    /// The invisible strip-sized window the reservation is registered
+    /// on, kept for the overlay's life so its handle is never reused
+    /// under a queued appbar removal. Never the showing window.
+    strip_win: Option<isize>,
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
@@ -169,18 +183,21 @@ pub struct Overlay {
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    /// A game is full screen and the input window is hidden altogether, so
+    /// the corner is neither painted nor clickable until it ends.
+    vanished: bool,
     hide_at: Option<Instant>,
 }
 
 impl Overlay {
-    pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
+    pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor, trial: bool) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
-        Self::inside(gfx, st, m, show, input).inspect_err(|_| {
+        Self::inside(gfx, st, m, show, input, trial).inspect_err(|_| {
             win::destroy(input);
             win::destroy(show);
         })
     }
-    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
+    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize, trial: bool) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
@@ -214,7 +231,11 @@ impl Overlay {
             corner,
             corner_hot: false,
             corner_painted: None,
+            corner_on: false,
+            trial,
+            shown: true,
             strip: None,
+            strip_win: None,
             bar: vec![],
             carriers: vec![],
             pop: None,
@@ -232,6 +253,7 @@ impl Overlay {
             alone: false,
             unseen: false,
             kept_off: false,
+            vanished: false,
             hide_at: None,
         };
         win::visible(show, true);
@@ -239,10 +261,15 @@ impl Overlay {
         Ok(o)
     }
     fn shadow(st: &State) -> f32 {
+        // Kept well under full strength: at 1.0 the islands' shadows
+        // merge in the gaps and along the edge into a near-black band
+        // behind the whole bar, most of all in the reserved strip where
+        // wallpaper, not a window, is behind them. Glass islands only,
+        // with a shadow, never a strip of their own.
         if st.pal.dark {
-            1.0
+            0.62
         } else {
-            0.55
+            0.42
         }
     }
     /// Pixels of the window as units of the interface.
@@ -274,22 +301,44 @@ impl Overlay {
         Ok(())
     }
 
-    /// Keep maximised windows off the bar.
+    /// Keep maximised windows off the bar. The reservation is registered
+    /// on its own invisible strip window, exactly the reserved rect on
+    /// the selected edge, never on the full-screen showing window: the
+    /// overlay stays transparent glass islands only, with no appbar
+    /// background along either edge. Trial mode never reserves at all
+    /// (see `App::reserve`), so no second bar is drawn or held at the
+    /// other edge there either.
     pub fn reserve(&mut self, st: &State, on: bool) {
         if !on {
             self.strip = None;
+            if let Some(w) = self.strip_win {
+                win::visible(w, false);
+            }
             return;
         }
         let height = (layout::STRIP * self.scale).round() as i32;
-        self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, st.cfg.bar.edge == Edge::Top, height);
+        let bottom = st.cfg.bar.edge == Edge::Bottom;
+        let (l, t, r, b) = ledge_core::layout::strip_rect(self.m.x, self.m.y, self.m.w, self.m.h, height, bottom);
+        let w = match self.strip_win {
+            Some(w) => w,
+            None => match win::strip_window(l, t, r - l, b - t) {
+                Ok(w) => {
+                    self.strip_win = Some(w);
+                    w
+                }
+                // No strip window, no reservation: the bar still shows,
+                // maximised windows simply reach under it.
+                Err(_) => return,
+            },
+        };
+        win::place(w, l, t, r - l, b - t);
+        win::visible(w, true);
+        self.strip.get_or_insert_with(|| Strip::new(w, win::STRIP)).set(&self.m, !bottom, height);
     }
     /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.
     pub fn area(&self, st: &State) -> (i32, i32, i32, i32) {
         let (m, h) = (&self.m, ((layout::STRIP + 4.0 - layout::MARGIN) * self.scale).round() as i32);
-        match st.cfg.bar.edge {
-            Edge::Bottom => (m.x, m.y + m.h - h, m.x + m.w, m.y + m.h),
-            Edge::Top => (m.x, m.y, m.x + m.w, m.y + h),
-        }
+        ledge_core::layout::strip_rect(m.x, m.y, m.w, m.h, h, st.cfg.bar.edge == Edge::Bottom)
     }
     pub fn forget_strip(&mut self) {
         self.strip = None;
@@ -300,7 +349,10 @@ impl Overlay {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
-        let grown = panel.as_ref().and_then(|p| Some((grows_from(&p.what)?, views::size(st, &sh, self.ctx, &p.what))));
+        // Floating panels stand beside the bar: no island grows, and
+        // the panel takes the popover's place below instead.
+        let floating_panels = st.cfg.bar.floating_panels;
+        let grown = if floating_panels { None } else { panel.as_ref().and_then(|p| Some((grows_from(&p.what)?, views::size(st, &sh, self.ctx, &p.what)))) };
         let mut places = layout::islands(st, &sh, &mut self.ctx, grown);
         if self.alone {
             if let Some(p) = places.iter_mut().find(|p| p.0 == Island::Pill) {
@@ -321,7 +373,7 @@ impl Overlay {
 
         let mut old = std::mem::take(&mut self.bar);
         for (i, r) in &places {
-            let what = panel.as_ref().map(|p| &p.what).filter(|w| grows_from(w) == Some(*i)).cloned().unwrap_or(What::Island(*i));
+            let what = if floating_panels { What::Island(*i) } else { panel.as_ref().map(|p| &p.what).filter(|w| grows_from(w) == Some(*i)).cloned().unwrap_or(What::Island(*i)) };
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
@@ -374,12 +426,18 @@ impl Overlay {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
 
         // What floats: at most one popover, one sheet, one menu, one tooltip.
-        let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grows_from(&p.what).is_none() && in_the_middle(&p.what) == sheet);
+        let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| (floating_panels || grows_from(&p.what).is_none()) && in_the_middle(&p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
+                // Beside the bar, over the island it belongs to, with a
+                // gap between panel and island. The island stays put.
+                w if floating_panels && grows_from(w).is_some() => {
+                    let island = grows_from(w).and_then(|i| places.iter().find(|x| x.0 == i).map(|x| x.1)).unwrap_or(p.from);
+                    ledge_core::layout::floating_panel((cx.ctx.w, cx.ctx.h), island, s, 10.0, layout::MARGIN, bottom)
+                }
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
@@ -426,14 +484,14 @@ impl Overlay {
     }
 
     /// The picture of a carried window, if any of it is on this screen.
-    fn card(&self, c: &Cargo) -> Option<Rect> {
+    fn card(&self, st: &State, c: &Cargo) -> Option<Rect> {
         let (x, y) = self.point(c.at.0 - self.m.x, c.at.1 - self.m.y);
-        let (w, h) = views::widgets::PREVIEW;
+        let (w, h) = st.cfg.windows.preview_size.card();
         let r = rect(x - c.grip.0, y - c.grip.1, w, h);
         (r.right() > 0.0 && r.x < self.ctx.w && r.bottom() > 0.0 && r.y < self.ctx.h).then_some(r)
     }
-    pub fn concerns(&self, c: &Cargo) -> bool {
-        c.to.is_some_and(|l| l.monitor == self.m.id) || self.card(c).is_some()
+    pub fn concerns(&self, st: &State, c: &Cargo) -> bool {
+        c.to.is_some_and(|l| l.monitor == self.m.id) || self.card(st, c).is_some()
     }
     /// The pointer moves with a window, or without one again. Screens next to each other each show
     /// their part of the picture.
@@ -443,7 +501,7 @@ impl Overlay {
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let size = (self.m.w as f32, self.m.h as f32);
-        let card = cargo.and_then(|c| Some((What::Carried(c.win), self.card(c)?)));
+        let card = cargo.and_then(|c| Some((What::Carried(c.win), self.card(st, c)?)));
         match (self.cargo.as_mut(), &card) {
             (Some(s), Some((what, r))) => s.update(&cx, what, *r, dirty, None)?,
             (None, Some((what, r))) => {
@@ -508,6 +566,11 @@ impl Overlay {
         if list.is_empty() {
             self.thumbs.clear();
             self.thumbs_at = None;
+        } else if self.thumbs.same_sources(&list) {
+            // The same pictures, new places (a card dragged among its
+            // siblings): move them now, or they would trail the cards.
+            self.thumbs_at = None;
+            self.thumbs.show(&list, 9.0 * self.scale);
         } else {
             self.thumbs_at = Some(Instant::now() + if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() });
         }
@@ -538,9 +601,10 @@ impl Overlay {
         }
         if self.corner_visible(st) {
             // The show-desktop corner: only this strip, so the rest of the
-            // screen stays the app's. It hides with the bar.
-            let r = px(self.corner_rect(st), k);
-            v.push((r.x as i32, r.y as i32, self.m.w, r.bottom() as i32, 0));
+            // screen stays the app's. It stays while the bar is away, so the
+            // strip is in the mask whenever the line is painted.
+            let (l, t, r, b) = self.corner_mask(st);
+            v.push((l, t, r, b, 0));
         }
         if v != self.region {
             win::region(self.input, &v);
@@ -549,16 +613,23 @@ impl Overlay {
     }
 
     /// The corner that shows the desktop: the far end of the bar's edge, on every
-    /// screen. It hides with the bar: full-screen apps and auto-hide take it away,
-    /// and the setting can switch it off.
+    /// screen. It does not hide with the bar: auto-hide and the pill coming out
+    /// alone leave it where it is. Only the setting, something full screen
+    /// on this screen (`kept_off`), and a game taking the input window away
+    /// (`vanished`) take it away, so paint and mask always agree.
     pub fn corner_visible(&self, st: &State) -> bool {
-        st.cfg.bar.show_desktop && self.side == Side::Here && !self.kept_off
+        st.cfg.bar.show_desktop && !self.kept_off && !self.vanished
     }
     pub fn corner_at(&self, st: &State, x: f32, y: f32) -> bool {
         self.corner_visible(st) && self.corner_rect(st).contains(x, y)
     }
-    fn corner_rect(&self, st: &State) -> Rect {
-        ledge_core::layout::desktop_corner(self.ctx.w, self.ctx.h, layout::STRIP, st.cfg.bar.edge == Edge::Bottom)
+    pub fn corner_rect(&self, st: &State) -> Rect {
+        ledge_core::layout::desktop_corner(self.ctx.w, self.ctx.h, layout::STRIP, st.cfg.bar.edge == Edge::Bottom, self.trial)
+    }
+    /// The corner strip in physical pixels, as it stands in the input
+    /// window's region mask.
+    pub fn corner_mask(&self, st: &State) -> (i32, i32, i32, i32) {
+        ledge_core::layout::desktop_corner_mask(self.corner_rect(st), self.scale, self.m.w)
     }
     /// Give the corner a place among the bar's buttons, so the keyboard can reach
     /// it, a screen reader can name it, and pointing at it shows its name. It
@@ -597,22 +668,42 @@ impl Overlay {
         }
     }
     fn paint_corner(&mut self, st: &State) {
-        if !self.corner_visible(st) {
+        self.corner_on = self.corner_visible(st);
+        if !self.corner_on {
             if self.corner_painted.take().is_some() {
                 let _ = self.corner.hide(Duration::from_millis(120));
             }
+            // Nothing of ours is left on this screen: let the showing window
+            // go once the line has faded, as when the bar went away. This is
+            // also what hands the screen to a full-screen app that arrived
+            // while the corner was keeping the window up.
+            if self.side == Side::Gone && self.shown && self.hide_at.is_none() {
+                self.hide_at = Some(Instant::now() + Duration::from_millis(180));
+            }
             return;
         }
+        // The line lives on the showing window, which the bar going away
+        // would otherwise hide: keep it up, and call off any hiding already
+        // scheduled, for as long as the corner is on.
+        self.hide_at = None;
+        self.set_shown(true);
         let painted = (self.corner_hot, st.cfg.bar.edge == Edge::Bottom);
         if self.corner_painted == Some(painted) && self.corner.at().is_some() {
             return;
         }
         self.corner_painted = Some(painted);
-        let (h, mid) = (views::bar::H, views::bar::PILL_H / 2.0 + layout::MARGIN);
-        let line = ledge_core::layout::desktop_line(self.ctx.w, self.ctx.h, h, mid, st.cfg.bar.edge == Edge::Bottom);
+        // About half the pill's height, centred where the pill's centre sits.
+        let (h, mid) = (views::bar::PILL_H / 2.0, views::bar::PILL_H / 2.0 + layout::MARGIN);
+        let line = ledge_core::layout::desktop_line(self.ctx.w, self.ctx.h, h, mid, st.cfg.bar.edge == Edge::Bottom, self.trial);
         let col = if self.corner_hot { st.pal.accent } else { st.pal.text.alpha(0.45) };
         let _ = self.corner.color(&self.gfx, col);
-        let _ = self.corner.go(px(line, self.scale), 1.5 * self.scale, None, Duration::from_millis(120));
+        let _ = self.corner.go(px(line, self.scale), 1.0 * self.scale, None, Duration::from_millis(120));
+    }
+    /// Show or hide the showing window, only on a change.
+    fn set_shown(&mut self, on: bool) {
+        if std::mem::replace(&mut self.shown, on) != on {
+            win::visible(self.show, on);
+        }
     }
 
     /// The part between the middle of an island and the edge of the screen. It belongs to the island
@@ -762,26 +853,39 @@ impl Overlay {
         }
         let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
         if side == Side::Gone {
-            // Gone from the screen altogether, so the system can hand it to the video or the game.
-            self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
+            // Gone from the screen altogether, so the system can hand it to the
+            // video or the game, unless the corner is staying: its line is
+            // painted on the showing window, which then stays up with it.
+            if !self.corner_visible(st) {
+                self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
+            }
             if !self.kept_off {
+                if self.corner_visible(st) {
+                    win::raise(self.show);
+                }
                 win::raise(self.input);
             }
         } else if was == Side::Gone {
             self.wake();
         }
+        // The corner does not move with the bar, but repaint it anyway: the
+        // islands leaving or arriving must not leave a stale line, a missing
+        // spot, or a mask that disagrees with what is painted.
+        self.corner_painted = None;
+        self.corner_spot(st);
         self.paint_corner(st);
         self.mask(st);
     }
     fn wake(&mut self) {
         self.hide_at = None;
-        win::visible(self.show, true);
+        self.set_shown(true);
         win::raise(self.show);
         win::raise(self.input);
     }
     /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
     pub fn keep_off(&mut self, st: &State, on: bool) {
         if std::mem::replace(&mut self.kept_off, on) != on {
+            self.corner_spot(st);
             self.paint_corner(st);
             self.mask(st);
         }
@@ -794,7 +898,11 @@ impl Overlay {
         }
         if self.side == Side::Gone {
             self.wake();
-            self.hide_at = Some(Instant::now() + time);
+            // The glow fades by itself; the window only goes back to sleep
+            // when the corner is not staying on it.
+            if !self.corner_visible(st) {
+                self.hide_at = Some(Instant::now() + time);
+            }
         }
         let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
     }
@@ -870,9 +978,15 @@ impl Overlay {
             let _ = s.glass.press(true, None).and_then(|_| s.glass.press(false, motion.bounce()));
         }
     }
-    /// For games: not even the thread at the edge stays.
-    pub fn vanish(&self, gone: bool) {
-        win::visible(self.input, !gone);
+    /// For games: not even the thread at the edge stays, and neither does
+    /// the corner line, since nothing here can be clicked until it ends.
+    pub fn vanish(&mut self, st: &State, gone: bool) {
+        if std::mem::replace(&mut self.vanished, gone) != gone {
+            win::visible(self.input, !gone);
+            self.corner_spot(st);
+            self.paint_corner(st);
+            self.mask(st);
+        }
     }
 
     /// Finish what was scheduled. Returns when to look again.
@@ -915,13 +1029,17 @@ impl Overlay {
         soon(self.fading_drags.iter().map(|f| f.1).min());
         if self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
-            win::visible(self.show, false);
+            // A corner painted since this was scheduled keeps its window:
+            // paint_corner calls the hiding off, and this is the backstop.
+            if !self.corner_on {
+                self.set_shown(false);
+            }
         }
         soon(self.hide_at);
         next
     }
     pub fn raise(&self) {
-        if self.side != Side::Gone {
+        if self.side != Side::Gone || self.corner_on {
             win::raise(self.show);
             win::raise(self.input);
         } else if !self.kept_off {
@@ -938,6 +1056,9 @@ impl Drop for Overlay {
         crate::drop::refuse(self.input);
         win::destroy(self.input);
         win::destroy(self.show);
+        if let Some(w) = self.strip_win.take() {
+            win::destroy(w);
+        }
     }
 }
 

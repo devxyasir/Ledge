@@ -12,7 +12,7 @@ use ledge_core::edit::TextBox;
 use ledge_core::feeds::{Sky, Town, Weather};
 use ledge_core::i18n::tr;
 use ledge_core::ics::Event;
-use ledge_core::release::{Note, Release, Version};
+use ledge_core::release::{Check, CheckState, Note, Release, Version};
 use ledge_core::removal::{Entry, Remove};
 use ledge_core::stash::{Picture, Sort, StashKind};
 use ledge_core::store::{OwnEvent, Todo};
@@ -332,11 +332,12 @@ fn new_version(newer: bool) -> Update {
     ];
     let version = if newer { Version(own.0, own.1 + 1, 0) } else { own };
     let release = Release { version, notes, url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new(), sig_url: String::new(), sig_api: String::new() };
-    Update { release: Some(release), stage: Stage::Rest, looked: Some(Date::new(2026, 5, 14).at(16 * 60)) }
+    let check = CheckState { check: if newer { Check::Found(version) } else { Check::UpToDate }, checked_at: Some(Date::new(2026, 5, 14).at(16 * 60)), asked: false };
+    Update { release: Some(release), stage: Stage::Rest, check }
 }
 
 fn agent(title: &str, phase: Phase) -> Agent {
-    Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
+    Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase, source: "t3".into(), cwd: String::new(), since: 0, window: 0 }
 }
 
 fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
@@ -438,7 +439,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
-    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false });
+    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, accent: None });
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();
@@ -482,7 +483,13 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.tasks = ids
         .iter()
         .enumerate()
-        .map(|(i, id)| Task { id: id.clone(), windows: if i % 2 == 0 { (0..1 + i as isize / 3).map(|k| (i * 10) as isize + k + 1).collect() } else { vec![] }, pinned: i < 5 })
+        .map(|(i, id)| Task {
+            id: id.clone(),
+            app: id.clone(),
+            profile: None,
+            windows: if i % 2 == 0 { (0..1 + i as isize / 3).map(|k| (i * 10) as isize + k + 1).collect() } else { vec![] },
+            pinned: i < 5,
+        })
         .collect();
     for t in &st.tasks {
         for w in &t.windows {
@@ -523,6 +530,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
     st.track = Some(os::media::Track {
         app: "MSEdge".into(),
+        nth: 0,
         title: "Northern Lights".into(),
         artist: "The Quiet Hours".into(),
         cover: Some(cover),
@@ -535,6 +543,24 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         can_seek: true,
         sources: 2,
     });
+    st.players = vec![
+        st.track.clone().unwrap(),
+        os::media::Track {
+            app: "Spotify".into(),
+            nth: 0,
+            title: "Second Player".into(),
+            artist: "Another App".into(),
+            cover: None,
+            playing: false,
+            position: 12.0,
+            duration: 180.0,
+            at: Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            sources: 2,
+        },
+    ];
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
     let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
     st.sound = os::audio::Sound {
@@ -560,11 +586,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     };
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
-    st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
+    st.screens = vec![os::power::Screen { monitor: 1, level: 0.7, hdr: true }];
     st.mode = Some(os::power::Mode::Balanced);
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
-    let disk = |letter, label: &str, free, total| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB };
+    let disk = |letter, label: &str, free, total| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy: 0.23 };
     st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953), disk('D', "Games", 120, 1862)], down: 1.4e6, up: 9.2e4 };
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
@@ -624,12 +650,26 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
             st.screen.add(day.add(-d), a, 900 * (5 - i as i64) + d * 700);
         }
     }
-    // One today, one yesterday, one earlier, so renders show all headings.
+    // One pinned, one today, one yesterday, one earlier, so renders
+    // show all headings, with a closed app and an agent project below.
     st.recent = vec![
         ("notepad.exe".into(), r"C:\Windows\notepad.exe".into(), st.now - 3600),
         ("win.ini".into(), r"C:\Windows\win.ini".into(), st.now - 86_400),
         ("notes.txt".into(), r"C:\Users\Yasir\Documents\notes.txt".into(), st.now - 5 * 86_400),
     ];
+    st.cfg.search.pinned_files = vec![r"C:\Users\Yasir\Documents\notes.txt".into()];
+    st.closed_apps = ids.iter().take(2).enumerate().map(|(i, id)| (id.clone(), st.now - 900 * (i as i64 + 1))).collect();
+    st.agents = Some(vec![Agent {
+        id: "opencode:render".into(),
+        title: "ledge".into(),
+        project: "ledge".into(),
+        run: utc.to_string(),
+        phase: Phase::Done,
+        source: "opencode".into(),
+        cwd: r"C:\dev\ledge".into(),
+        since: utc - 600,
+        window: 0,
+    }]);
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
