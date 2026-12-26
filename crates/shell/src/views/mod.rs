@@ -60,7 +60,14 @@ pub fn title(st: &State, w: &What) -> String {
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
-        What::Windows(id) => st.app_name(id),
+        What::Windows(id) => match st.tasks.iter().find(|t| t.id == *id) {
+            // One profile's previews are named for that profile too.
+            Some(t) => match st.task_profile(t) {
+                Some(p) => format!("{} · {} {}", st.app_name(&t.app), p.name, tr("profile")),
+                None => st.app_name(&t.app),
+            },
+            None => st.app_name(ledge_core::profiles::app_of_group(id)),
+        },
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
         What::Welcome(_) => ledge_core::APP.into(),
@@ -78,7 +85,8 @@ pub fn topics(w: &What) -> u32 {
     use topic::*;
     match w {
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
-        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
+        What::Island(I::Status) => NET | SOUND | POWER | WEATHER | PRIVACY | TRAY | ICONS,
+        What::Island(I::Clock) => CLOCK,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
@@ -95,13 +103,13 @@ pub fn topics(w: &What) -> u32 {
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
         What::Switcher => VIEW | ICONS | EDIT,
-        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
+        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | MEDIA,
         What::Weather => WEATHER,
         What::Windows(_) | What::Carried(_) => APPS | ICONS,
         What::Agent => AGENT | EDIT | VIEW,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
-        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
+        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | TRAY,
     }
 }
 
@@ -150,7 +158,9 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
-        What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
+        // The panel grows room for a failure and changes its button with
+        // the check, so both belong in the key.
+        What::Update => (format!("update{:?}{:?}", std::mem::discriminant(&st.update.stage), std::mem::discriminant(&st.update.check.check)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         w => (format!("{w:?}"), String::new()),
     };
@@ -171,7 +181,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
-        What::Carried(_) => widgets::PREVIEW,
+        What::Carried(_) => st.cfg.windows.preview_size.card(),
         What::Agent => agent::size(ctx),
         What::Menu(m) => menu::size(st, sh, m),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
@@ -249,7 +259,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_list_changes_under_the_same_chrome() {
-        let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false };
+        let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
         let mut st = State::new(Default::default(), look);
         let home = key(&st, &What::Home);
         st.tab = Tab::Todo;

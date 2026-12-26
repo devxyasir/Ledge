@@ -3,7 +3,8 @@ use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use ledge_compose::painter::Shared;
-use ledge_core::i18n::tr;
+use ledge_core::date::Date;
+use ledge_core::i18n::{long_date, tr};
 use ledge_core::rect;
 use ledge_core::removal::{self, Remove};
 use ledge_core::stash::StashKind;
@@ -32,33 +33,43 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
     let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true });
     match m {
         Menu::App(id) => {
+            // `id` is the bar group: one profile's icon when icons split.
+            // Windows and closing are that group's; pinning, hiding, the
+            // icon and launching belong to the app behind it.
             let t = st.tasks.iter().find(|t| t.id == *id);
+            let app = t.map_or_else(|| ledge_core::profiles::app_of_group(id).to_string(), |t| t.app.clone());
             let open = t.is_some_and(|t| !t.windows.is_empty());
-            let game = id.starts_with("steam:");
+            let game = app.starts_with("steam:");
             let mut v = vec![];
             if open && !game {
-                v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
+                v.push(i(g::ADD, tr("New window"), Act::NewWindow(app.clone())));
             } else if !open {
-                v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
+                v.push(i(g::WINDOW, tr("Open"), Act::Launch(app.clone())));
             }
             if !game {
-                v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
+                v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(app.clone())));
             }
-            v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
+            v.extend(search::place(st, &app).map(|(glyph, label, act)| i(glyph, label, act)));
             if t.is_some_and(|t| t.windows.len() > 1) {
                 // The way to them without a mouse to hover with.
                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
             }
             v.push(None);
-            v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
-            v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
-            v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
+            v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(app.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(app.clone())) });
+            v.push(if st.cfg.bar.icons.contains_key(&app) {
+                i(g::RESTART, tr("Original icon"), Act::ResetIcon(app.clone()))
+            } else {
+                i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(app.clone()))
+            });
+            v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(app.clone())));
             if open {
                 v.push(None);
                 let many = t.is_some_and(|t| t.windows.len() > 1);
                 v.push(i(g::CLOSE, if many { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
-                // Explorer is also the desktop.
-                if !id.eq_ignore_ascii_case(ledge_core::tasks::EXPLORER) {
+                // Explorer is also the desktop. Ending the task of one
+                // profile would end the whole browser, every profile
+                // with it, so a split icon does not offer it.
+                if t.is_some_and(|t| t.profile.is_none()) && !app.eq_ignore_ascii_case(ledge_core::tasks::EXPLORER) {
                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
                 }
             }
@@ -82,7 +93,15 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             vec![Some(first), None, bad(g::DELETE, tr("Uninstall"), Act::Uninstall(id.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::File(path) => {
-            vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))]
+            let mut v = vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))];
+            // Pinning belongs to recents: while the master switch is
+            // off, nothing new is collected, pins included.
+            if st.cfg.search.recent {
+                let pinned = ledge_core::recents::is_pinned(&st.cfg.search.pinned_files, path);
+                v.push(None);
+                v.push(i(if pinned { g::UNPIN } else { g::PIN }, if pinned { tr("Unpin file") } else { tr("Pin file") }, Act::PinRecent(path.clone())));
+            }
+            v
         }
         Menu::Bar => {
             let mut v = vec![];
@@ -102,6 +121,15 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
                 i(g::CLOSE, tr("Quit"), Act::Quit),
             ]);
             v
+        }
+        Menu::Clock => {
+            let day = Date::of(st.now);
+            vec![
+                i(g::COPY, tr("Copy date"), Act::Copy(format!("{}, {}", long_date(day), day.y))),
+                None,
+                i(g::CLOCK, tr("Date and time settings"), Act::Url("ms-settings:dateandtime".into())),
+                i(g::SETTINGS, tr("Island settings"), Act::Open(What::Settings(Page::Bar))),
+            ]
         }
         Menu::Power => vec![
             i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),

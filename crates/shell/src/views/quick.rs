@@ -14,18 +14,95 @@ const TRAY_COLS: usize = 8;
 fn tray(st: &State) -> Vec<usize> {
     st.tray.iter().enumerate().filter(|(_, i)| !i.hidden && !i.of_windows() && i.image.is_some()).map(|(i, _)| i).collect()
 }
+/// Players shown in quick settings; the home panel lists them all.
+const PLAYERS: usize = 3;
+/// App volume rows in quick settings; the Sound page lists them all.
+const APP_ROWS: usize = 3;
+fn media_height(st: &State) -> f32 {
+    let n = st.players.len().min(PLAYERS);
+    if n == 0 {
+        0.0
+    } else {
+        28.0 + n as f32 * 54.0 + 8.0
+    }
+}
+fn apps_height(st: &State) -> f32 {
+    let n = st.sound.sessions.len().min(APP_ROWS);
+    if n == 0 {
+        0.0
+    } else {
+        28.0 + n as f32 * 46.0 + 8.0
+    }
+}
+
+/// One player and its own controls: previous, play or pause, and next
+/// tell this player, whichever one the pill follows.
+pub fn player_row(ui: &mut Ui, r: Rect, t: &ledge_platform::media::Track) {
+    use ledge_platform::media::{Cmd, Control};
+    let (st, c) = (ui.st, ui.c);
+    ui.card(r);
+    let mut a = r.inset(10.0, 0.0);
+    let icon = a.cut_left(34.0).center(32.0, 32.0);
+    ui.picture(&IconRef::App(t.app.clone()), icon);
+    a.cut_left(10.0);
+    let mut keys = a.cut_right(102.0);
+    for (glyph, label, control, can) in [
+        (g::PREV, tr("Previous"), Control::Prev, t.can_prev),
+        (if t.playing { g::PAUSE } else { g::PLAY }, if t.playing { tr("Pause") } else { tr("Play") }, Control::Toggle, true),
+        (g::NEXT, tr("Next"), Control::Next, t.can_next),
+    ] {
+        let b = keys.cut_left(34.0).center(32.0, 32.0);
+        if can {
+            ui.icon_button(b, glyph, &format!("{label}: {}", t.title), Act::Media(Cmd::For(t.app.clone(), t.nth, control)));
+        } else {
+            ui.p.icon(glyph, b, 15.0, c.faint);
+        }
+    }
+    let name = st.app_name(&t.app);
+    ui.text(&t.title, rect(a.x, a.cy() - 19.0, a.w, 20.0), 13.0, 600, c.text);
+    let sub = if t.artist.is_empty() { name } else { format!("{} · {name}", t.artist) };
+    ui.text(&sub, rect(a.x, a.cy() + 2.0, a.w, 17.0), 11.5, 400, c.dim);
+}
+
+/// One app's volume: its picture mutes it, the line is its slider.
+fn app_volume(ui: &mut Ui, r: Rect, s: &ledge_platform::audio::Session) {
+    let (st, c) = (ui.st, ui.c);
+    let mut r = r.inset(4.0, 2.0);
+    let name = if s.exe.is_empty() { tr("System sounds").to_string() } else { st.app_name(&s.exe) };
+    let i = r.cut_left(32.0).center(30.0, 30.0);
+    if s.exe.is_empty() {
+        ui.p.icon(g::SPEAKER, i, 18.0, c.dim);
+    } else {
+        ui.picture(&IconRef::App(s.exe.clone()), i);
+    }
+    ui.spot(i, &format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") }), 9.0, Act::MuteApp(s.exe.clone(), !s.muted)).role = Role::Toggle(s.muted);
+    r.cut_left(12.0);
+    let mut top = r.cut_top((r.h - 18.0).max(18.0));
+    ui.right(&if s.muted { tr("Muted").to_string() } else { percent(s.volume) }, top.cut_right(64.0), 11.5, 400, c.dim);
+    ui.text(&name, top, 12.5, 600, c.text);
+    let line = r.cut_top(18.0);
+    let v = if s.muted { 0.0 } else { s.volume };
+    let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
+    ui.p.fill(b, 3.0, c.track);
+    ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
+    ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
+    let spot = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
+    spot.role = Role::Slider;
+    spot.glow = None;
+    spot.value = v;
+}
 fn brightness(st: &State, ctx: Ctx) -> Option<&ledge_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)
 }
 
 #[test]
 fn brightness_never_controls_a_different_screen() {
-    let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false };
+    let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
     let mut st = State::new(Default::default(), look);
     let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-    st.screens.push(ledge_platform::power::Screen { monitor: 2, level: 0.5 });
+    st.screens.push(ledge_platform::power::Screen { monitor: 2, level: 0.5, hdr: false });
     assert!(brightness(&st, ctx).is_none());
-    st.screens.push(ledge_platform::power::Screen { monitor: 1, level: 0.3 });
+    st.screens.push(ledge_platform::power::Screen { monitor: 1, level: 0.3, hdr: true });
     assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
 }
 
@@ -34,7 +111,18 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Main => {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+            PAD * 2.0
+                + 2.0 * 62.0
+                + 8.0
+                + 12.0
+                + sliders * 48.0
+                + media_height(st)
+                + apps_height(st)
+                + 2.0 * 66.0
+                + 8.0
+                + 12.0
+                + if n > 0.0 { 28.0 + n * 42.0 + 8.0 + if st.tray_pin_mode { 22.0 } else { 0.0 } } else { 0.0 }
+                + 36.0
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + st.sound.sessions.len().max(1) as f32 * 56.0).min(620.0),
@@ -157,11 +245,28 @@ fn main(ui: &mut Ui, mut a: Rect) {
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), Some(Act::Open(What::Quick(Quick::Power))));
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
-        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+        // On an HDR screen this is the brightness Windows gives
+        // ordinary content there; the slider says so.
+        let label = if s.hdr { tr("Brightness (HDR)") } else { tr("Brightness") };
+        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), label, Slide::Brightness(s.monitor));
         a.cut_top(10.0);
     }
     ui.slider(a.cut_top(38.0), if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
     a.cut_top(10.0);
+    if !st.players.is_empty() {
+        ui.text(tr("Music"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        for t in st.players.iter().take(PLAYERS) {
+            player_row(ui, a.cut_top(54.0).inset(0.0, 3.0), t);
+        }
+        a.cut_top(8.0);
+    }
+    if !st.sound.sessions.is_empty() {
+        ui.text(tr("App volume"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        for s in st.sound.sessions.iter().take(APP_ROWS) {
+            app_volume(ui, a.cut_top(46.0), s);
+        }
+        a.cut_top(8.0);
+    }
 
     let focus = st.timer.as_ref().is_some_and(|t| t.focus);
     let tiles: [(char, &str, Option<bool>, Act); 8] = [
@@ -189,16 +294,38 @@ fn main(ui: &mut Ui, mut a: Rect) {
     a.cut_top(4.0);
     let icons = tray(st);
     if !icons.is_empty() {
-        ui.text(tr("In the background"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        let mut head = a.cut_top(28.0);
+        let label = if st.tray_pin_mode { tr("Done") } else { tr("Pin icons") };
+        let w = ui.p.measure(label, 12.5, 600) + 40.0;
+        ui.button(head.cut_right(w).inset(0.0, 1.0), Some(g::PIN), label, if st.tray_pin_mode { Kind::Primary } else { Kind::Normal }, Act::TrayPinMode);
+        ui.text(tr("In the background"), head.inset(4.0, 0.0), 12.5, 600, c.dim);
+        if st.tray_pin_mode {
+            ui.text(tr("Choose icons to keep on the bar"), a.cut_top(22.0).inset(4.0, 0.0), 11.5, 400, c.faint);
+        }
         for row in icons.chunks(TRAY_COLS) {
             for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
                 let t = &st.tray[*i];
                 let q = r.center(38.0, 38.0);
                 let tip = if t.tip.is_empty() { tr("App in the background").to_string() } else { t.tip.replace(['\r', '\n'], " ") };
-                let s = ui.spot(q, &tip, 11.0, Act::Tray(*i));
-                s.alt = Act::TrayMenu(*i);
-                s.tip = Some(tip);
+                let pinned = st.tray_pinned(*i);
+                if pinned {
+                    ui.p.fill(q, 11.0, c.accent.alpha(0.22));
+                }
+                if st.tray_pin_mode {
+                    let label = format!("{}: {tip}", if pinned { tr("Unpin from the bar") } else { tr("Pin to the bar") });
+                    let s = ui.spot(q, &label, 11.0, Act::TrayPin(*i));
+                    s.alt = Act::TrayPin(*i);
+                    s.role = Role::Toggle(pinned);
+                    s.tip = Some(label);
+                } else {
+                    let s = ui.spot(q, &tip, 11.0, Act::Tray(*i));
+                    s.alt = Act::TrayMenu(*i);
+                    s.tip = Some(tip);
+                }
                 ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
+                if pinned {
+                    ui.p.icon(g::PIN, rect(q.right() - 13.0, q.y + 1.0, 12.0, 12.0), 9.0, c.accent);
+                }
             }
         }
         a.cut_top(8.0);
@@ -360,29 +487,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 ui.text(tr("Nothing is playing"), a.cut_top(40.0).inset(4.0, 0.0), 13.0, 400, c.faint);
             }
             for s in &st.sound.sessions {
-                let mut r = a.cut_top(56.0).inset(4.0, 2.0);
-                let name = if s.exe.is_empty() { tr("System sounds").to_string() } else { st.app_name(&s.exe) };
-                let i = r.cut_left(32.0).center(30.0, 30.0);
-                if s.exe.is_empty() {
-                    ui.p.icon(g::SPEAKER, i, 18.0, c.dim);
-                } else {
-                    ui.picture(&IconRef::App(s.exe.clone()), i);
-                }
-                ui.spot(i, &format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") }), 9.0, Act::MuteApp(s.exe.clone(), !s.muted)).role = Role::Toggle(s.muted);
-                r.cut_left(12.0);
-                let mut top = r.cut_top(24.0);
-                ui.right(&if s.muted { tr("Muted").to_string() } else { percent(s.volume) }, top.cut_right(64.0), 11.5, 400, c.dim);
-                ui.text(&name, top, 12.5, 600, c.text);
-                let line = r.cut_top(18.0);
-                let v = if s.muted { 0.0 } else { s.volume };
-                let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
-                ui.p.fill(b, 3.0, c.track);
-                ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
-                ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
-                let s = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
-                s.role = Role::Slider;
-                s.glow = None;
-                s.value = v;
+                app_volume(ui, a.cut_top(56.0), s);
             }
         }
         _ => {}
