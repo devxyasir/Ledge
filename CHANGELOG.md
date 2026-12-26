@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.11.0
+
+### Changed
+
+- Seasons art upgraded to semi-realistic: shaded snow with cursor trail and refill, thousands of grass blades bending from the cursor, real-petal flowers and flapping butterfly, soft sun bloom, glowing fireflies, sand and pebbles, veined tumbling leaves and scattering piles. Lite quality option for weak PCs.
+
 ## 0.10.0
 
 ### New

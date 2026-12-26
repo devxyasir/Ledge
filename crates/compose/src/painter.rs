@@ -285,6 +285,48 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillGeometry(&g, &b, None) }
         }
     }
+
+    /// A filled shape through these points with a vertical gradient:
+    /// snow lit from above and shaded blue underneath, a drift's
+    /// slope, anything with volume instead of a flat fill.
+    pub fn polygon_gradient(&self, points: &[(f32, f32)], stops: &[(f32, Color)]) {
+        if points.len() < 3 {
+            return;
+        }
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        for p in points {
+            top = top.min(p.1);
+            bottom = bottom.max(p.1);
+        }
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(v2(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for p in &points[1..] {
+                s.AddLine(v2(p.0, p.1));
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        if let (Some(g), Some(b)) = (g, self.gradient(stops, (0.0, top), (0.0, bottom.max(top + 1.0)))) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
+    /// An ellipse with a vertical gradient: a snowball lit from
+    /// above, shaded underneath, instead of a flat disc.
+    pub fn ellipse_gradient(&self, x: f32, y: f32, rx: f32, ry: f32, stops: &[(f32, Color)]) {
+        if rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        if let Some(b) = self.gradient(stops, (x, y - ry), (x, y + ry)) {
+            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: rx, radiusY: ry }, &b) }
+        }
+    }
+    /// A soft-edged ellipse: concentric rings fading out, for glows,
+    /// soft shadows and far snow that should have no hard rim.
+    pub fn soft_ellipse(&self, x: f32, y: f32, rx: f32, ry: f32, col: Color) {
+        for (k, a) in [(1.0, 0.10), (0.78, 0.16), (0.56, 0.24), (0.36, 0.34)] {
+            self.ellipse(x, y, rx * k, ry * k, col.alpha(col.a * a / 0.34 * 0.9));
+        }
+        self.ellipse(x, y, rx * 0.36, ry * 0.36, col);
+    }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
         unsafe {
             let g = self.gfx.factory.CreatePathGeometry().ok()?;
