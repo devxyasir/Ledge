@@ -17,7 +17,7 @@ use ledge_core::removal::{Entry, Remove};
 use ledge_core::stash::{Picture, Sort, StashKind};
 use ledge_core::store::{OwnEvent, Todo};
 use ledge_core::tasks::Task;
-use ledge_core::usage::{Plan, Window};
+use ledge_core::usage::{AgentStat, Plan, Window};
 use ledge_core::{rect, Rect};
 use ledge_platform as os;
 use ledge_platform::image::Pixels;
@@ -644,6 +644,14 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         plan("codex", "Codex", "Codex", vec![win("", 81.0, 9000, 18000), win("", 61.0, 2 * 86400, 7 * 86400)], 4000),
     ];
     st.found = crate::jobs::Found { t3: Some(2), own: vec![] };
+    st.claude_detect = ledge_core::hooks::Detect::Connected;
+    st.codex_detect = ledge_core::hooks::Detect::Found;
+    st.opencode_detect = ledge_core::hooks::Detect::Connected;
+    st.agent_stats = vec![
+        AgentStat { model: "Sonnet 4".into(), sessions: Some(42), tokens: Some(15_000), tokens_what: "context tokens", cost_usd: Some(1.25), last: utc - 300, ..AgentStat::new("claude") },
+        AgentStat { model: "gpt-5".into(), sessions: Some(17), tokens: Some(1_240_000), tokens_what: "tokens this session", last: utc - 4000, ..AgentStat::new("codex") },
+        AgentStat { model: "anthropic/claude-sonnet-4".into(), sessions: Some(9), tokens: Some(86_000), tokens_what: "tokens in recent replies", last: utc - 600, ..AgentStat::new("opencode") },
+    ];
     st.github = (0..200).map(|i| (day.add(i - 199), [0, 2, 1, 3, 4, 0, 1][(i * i) as usize % 7], (i * i) as u32 % 7 * 2)).map(|(d, l, n)| (d, l, if l == 0 { 0 } else { n.max(1) })).collect();
     for d in 0..7 {
         for (i, a) in ids.iter().enumerate().take(5) {

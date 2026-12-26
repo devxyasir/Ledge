@@ -600,10 +600,14 @@ impl Overlay {
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(&s.what, s.rect.h) * k) as i32));
         }
         if self.corner_visible(st) {
-            // The show-desktop corner: only this strip, so the rest of the
-            // screen stays the app's. It stays while the bar is away, so the
-            // strip is in the mask whenever the line is painted.
+            // The show-desktop corner: the strip reaching inward past
+            // the browser chrome or taskbar, plus the painted line's
+            // own frame, so a press aimed at the line itself lands
+            // here even left of the strip. It stays while the bar is
+            // away, so both are in the mask whenever the line is painted.
             let (l, t, r, b) = self.corner_mask(st);
+            v.push((l, t, r, b, 0));
+            let (l, t, r, b) = ledge_core::layout::desktop_corner_mask(self.corner_frame_rect(st), self.scale, self.m.w);
             v.push((l, t, r, b, 0));
         }
         if v != self.region {
@@ -614,14 +618,28 @@ impl Overlay {
 
     /// The corner that shows the desktop: the far end of the bar's edge, on every
     /// screen. It does not hide with the bar: auto-hide and the pill coming out
-    /// alone leave it where it is. Only the setting, something full screen
-    /// on this screen (`kept_off`), and a game taking the input window away
-    /// (`vanished`) take it away, so paint and mask always agree.
+    /// alone leave it where it is. It also stays when something covers the
+    /// screen (`kept_off`): a maximised frameless browser covering the whole
+    /// monitor reads as full screen here, and that is exactly when the corner
+    /// is wanted, so the bar steps aside and the line stays, topmost, over
+    /// the browser's chrome. Only the setting and a game taking the input
+    /// window away (`vanished`) take it away, so paint and mask always agree.
     pub fn corner_visible(&self, st: &State) -> bool {
-        st.cfg.bar.show_desktop && !self.kept_off && !self.vanished
+        st.cfg.bar.show_desktop && !self.vanished
     }
     pub fn corner_at(&self, st: &State, x: f32, y: f32) -> bool {
-        self.corner_visible(st) && self.corner_rect(st).contains(x, y)
+        // The strip, or the painted line's own frame beside it.
+        self.corner_visible(st) && (self.corner_rect(st).contains(x, y) || self.corner_frame_rect(st).contains(x, y))
+    }
+    /// The painted line, and the generous frame around it that also
+    /// counts as the corner.
+    pub fn corner_line_rect(&self, st: &State) -> Rect {
+        let (h, mid) = (views::bar::PILL_H / 2.0, views::bar::PILL_H / 2.0 + layout::MARGIN);
+        ledge_core::layout::desktop_line(self.ctx.w, self.ctx.h, h, mid, st.cfg.bar.edge == Edge::Bottom, self.trial)
+    }
+    pub fn corner_frame_rect(&self, st: &State) -> Rect {
+        let (h, mid) = (views::bar::PILL_H / 2.0, views::bar::PILL_H / 2.0 + layout::MARGIN);
+        ledge_core::layout::desktop_line_frame(self.ctx.w, self.ctx.h, h, mid, st.cfg.bar.edge == Edge::Bottom, self.trial)
     }
     pub fn corner_rect(&self, st: &State) -> Rect {
         ledge_core::layout::desktop_corner(self.ctx.w, self.ctx.h, layout::STRIP, st.cfg.bar.edge == Edge::Bottom, self.trial)
@@ -636,7 +654,7 @@ impl Overlay {
     /// rides on the status island's page; its rect is offset to the corner.
     fn corner_spot(&mut self, st: &State) {
         let visible = self.corner_visible(st);
-        let corner = self.corner_rect(st);
+        let corner = self.corner_frame_rect(st);
         for (i, surface) in &mut self.bar {
             if *i != Island::Status {
                 continue;
@@ -687,14 +705,18 @@ impl Overlay {
         // scheduled, for as long as the corner is on.
         self.hide_at = None;
         self.set_shown(true);
+        // Topmost, above a maximised browser's chrome: painting the
+        // line without raising leaves it under whatever was activated
+        // since, visible through glass but never clicked.
+        win::raise(self.show);
+        win::raise(self.input);
         let painted = (self.corner_hot, st.cfg.bar.edge == Edge::Bottom);
         if self.corner_painted == Some(painted) && self.corner.at().is_some() {
             return;
         }
         self.corner_painted = Some(painted);
         // About half the pill's height, centred where the pill's centre sits.
-        let (h, mid) = (views::bar::PILL_H / 2.0, views::bar::PILL_H / 2.0 + layout::MARGIN);
-        let line = ledge_core::layout::desktop_line(self.ctx.w, self.ctx.h, h, mid, st.cfg.bar.edge == Edge::Bottom, self.trial);
+        let line = self.corner_line_rect(st);
         let col = if self.corner_hot { st.pal.accent } else { st.pal.text.alpha(0.45) };
         let _ = self.corner.color(&self.gfx, col);
         let _ = self.corner.go(px(line, self.scale), 1.0 * self.scale, None, Duration::from_millis(120));
@@ -1039,6 +1061,9 @@ impl Overlay {
         next
     }
     pub fn raise(&self) {
+        if self.vanished {
+            return;
+        }
         if self.side != Side::Gone || self.corner_on {
             win::raise(self.show);
             win::raise(self.input);
