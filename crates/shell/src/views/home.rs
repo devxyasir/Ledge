@@ -21,7 +21,7 @@ fn tab(st: &State) -> Option<Tab> {
     let t = tabs(st);
     t.iter().copied().find(|x| *x == st.tab).or(t.first().copied())
 }
-fn weeks(st: &State) -> usize {
+pub fn weeks(st: &State) -> usize {
     if !st.month {
         return 1;
     }
@@ -29,7 +29,7 @@ fn weeks(st: &State) -> usize {
     let start = first.week_start(st.cfg.general.week_starts_monday);
     ((first.days() - start.days()) as usize + first.month_len() as usize).div_ceil(7)
 }
-fn agenda_height(st: &State) -> f32 {
+pub fn agenda_height(st: &State) -> f32 {
     let n = st.agenda(st.day).len();
     if n == 0 {
         40.0
@@ -184,7 +184,7 @@ fn media(ui: &mut Ui, r: Rect) {
     }
 }
 
-fn timer(ui: &mut Ui, r: Rect) {
+pub fn timer(ui: &mut Ui, r: Rect) {
     let (st, c) = (ui.st, ui.c);
     ui.card(r);
     let mut a = r.inset(10.0, 9.0);
@@ -312,7 +312,7 @@ pub fn body(ui: &mut Ui) {
     }
 }
 
-fn calendar(ui: &mut Ui, mut a: Rect) {
+pub fn calendar(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let monday = st.cfg.general.week_starts_monday;
     let today = st.today();
