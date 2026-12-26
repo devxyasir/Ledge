@@ -172,6 +172,23 @@ impl App {
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
             }
+            Act::StopwatchToggle => {
+                let sw = &mut self.st.stopwatch;
+                match sw.started.take() {
+                    Some(t) => sw.banked += t.elapsed(),
+                    None => sw.started = Some(Instant::now()),
+                }
+                self.dirty |= topic::TIMER;
+            }
+            Act::StopwatchLap => {
+                let e = self.st.stopwatch.elapsed();
+                self.st.stopwatch.laps.push(e);
+                self.dirty |= topic::TIMER | topic::VIEW;
+            }
+            Act::StopwatchReset => {
+                self.st.stopwatch = Default::default();
+                self.dirty |= topic::TIMER | topic::VIEW;
+            }
             Act::TimerStop => {
                 self.st.timer = None;
                 self.cancel(Tick::Second);
@@ -408,6 +425,96 @@ impl App {
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
+            Act::HookPreview(id, connect) => {
+                if let Some(tool) = ledge_core::hooks::Tool::from_id(id) {
+                    match crate::install::hook_preview(tool, connect) {
+                        Ok(diff) => self.st.hook_preview = Some((id, connect, diff)),
+                        Err(e) => self.say(tr("That did not work"), &e),
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::HookApply(id, connect) => {
+                self.st.hook_preview = None;
+                if let Some(tool) = ledge_core::hooks::Tool::from_id(id) {
+                    match crate::install::hook_apply(tool, connect) {
+                        Ok(()) => self.say(tool.name(), if connect { tr("Connected. It reports here while it works.") } else { tr("Disconnected. Only Ledge's entry was removed.") }),
+                        Err(e) => self.say(tr("That did not work"), &e),
+                    }
+                    self.st.opencode_ready = crate::install::hook_connected(ledge_core::hooks::Tool::OpenCode);
+                    self.st.antigravity_ready = crate::install::hook_connected(ledge_core::hooks::Tool::Antigravity);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::HookCancel => {
+                self.st.hook_preview = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterCheck => {
+                self.st.router.busy = true;
+                self.st.router.error.clear();
+                jobs::router_detect(&self.link);
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterConsent => {
+                // The one consent that matters: only now may Ledge ask the
+                // router on 127.0.0.1 for its model list.
+                if let Some(found) = &self.st.router.found {
+                    if found.version.is_some_and(ledge_core::router::version_ok) {
+                        self.st.router.consented = true;
+                        self.st.router.busy = true;
+                        self.st.router.error.clear();
+                        jobs::router_models(&self.link, found.port);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterModel(model) => {
+                self.st.router.chosen = Some(model);
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterApply => {
+                let (port, model) = match (&self.st.router.found, &self.st.router.chosen) {
+                    (Some(f), Some(m)) if self.st.router.consented => (f.port, m.clone()),
+                    _ => (0, String::new()),
+                };
+                if port > 0 {
+                    // Back up the settings file first, then apply. The
+                    // previous provider is kept in the settings for Restore.
+                    let dir = util::data_dir();
+                    let _ = std::fs::copy(dir.join("config.toml"), dir.join("config.before-9router.toml"));
+                    let already = self.st.cfg.agent.router_on;
+                    let mut outcome = Ok(());
+                    self.set(|c| match ledge_core::router::apply(&mut c.agent, port, &model) {
+                        Ok(prev) => {
+                            if !already {
+                                c.agent.router_prev = Some(prev);
+                            }
+                        }
+                        Err(e) => outcome = Err(e),
+                    });
+                    match outcome {
+                        Ok(()) => self.say("9Router", tr("The assistant now uses 9Router on this PC. Restore in Settings puts the old provider back.")),
+                        Err(e) => self.say(tr("That did not work"), &e),
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterRestore => {
+                if let Some(prev) = self.st.cfg.agent.router_prev.clone() {
+                    self.set(|c| {
+                        ledge_core::router::restore(&mut c.agent, &prev);
+                        c.agent.router_prev = None;
+                    });
+                    self.say("9Router", tr("Your previous provider settings are back."));
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterCancel => {
+                let found = self.st.router.found.take();
+                self.st.router = crate::state::RouterUi { checked: true, found, ..Default::default() };
+                self.dirty |= topic::VIEW;
+            }
             Act::LookForUpdate => self.look_for_update(),
             Act::Update => {
                 if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
@@ -539,6 +646,12 @@ impl App {
         };
         match f {
             Field::Search | Field::Filter | Field::Clips => {}
+            Field::SettingsSearch => {
+                if let Some(hit) = ledge_core::settings_search::search(&text).first() {
+                    let page = crate::views::settings::page_of(hit.page);
+                    self.open(What::Settings(page), None, None);
+                }
+            }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };
@@ -621,7 +734,7 @@ impl App {
                 self.agent_commit(f);
                 self.set_field(None);
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Name | Field::Font | Field::Github | Field::World => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -630,6 +743,10 @@ impl App {
         let t = self.st.draft(f).trim().to_string();
         match f {
             Field::Name => self.set(|c| c.general.name = t),
+            Field::World => {
+                let cities = ledge_core::clock::parse_cities(&[t]);
+                self.set(|c| c.clock.world = cities.iter().map(ledge_core::clock::format_city).collect());
+            }
             Field::Font => self.set(|c| c.look.font = t),
             Field::Github => {
                 // A pasted address of the profile is fine too.
