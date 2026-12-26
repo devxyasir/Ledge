@@ -953,7 +953,11 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => self.tray_foreground(false),
+            Msg::Windows(wins::Change::Foreground) => {
+                self.tray_foreground(false);
+                // An overlay taking the foreground (snipping above all) ducks the bar at once.
+                self.after(Tick::Look, 30);
+            }
             Msg::Windows(wins::Change::Moved) => {
                 self.after(Tick::Look, 60);
                 if self.st.cfg.bar.apps_per_screen {
@@ -1516,6 +1520,20 @@ impl App {
                 covered.push(s.m.id);
             }
         }
+        // Windows' own overlays stand over everything, and the bar
+        // used to stand over them: the snipping toolbar sat hidden
+        // under a top bar. Where one reaches the bar's strip, that
+        // screen counts as covered, so the bar ducks and the corner
+        // keeps off until the overlay goes. The show and hide events
+        // bring us here within a frame or two; the two-second look
+        // is only the backstop for one that slipped past.
+        for (monitor, rect) in wins::system_overlays() {
+            if let Some(s) = self.screens.iter().find(|s| s.m.id == monitor) {
+                if ledge_core::overlay::over_bar(rect, s.area(&self.st)) && !covered.contains(&monitor) {
+                    covered.push(monitor);
+                }
+            }
+        }
         let game = self.st.cfg.games.step_aside && !covered.is_empty() && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
             let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
@@ -1552,7 +1570,10 @@ impl App {
         // line, which then paints but never takes the click. A tray
         // app's own popup stays free to appear over Quick settings.
         for s in &self.screens {
-            if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+            // Never raise over a screen something full-screen or a
+            // system overlay has claimed: that is how the snipping
+            // toolbar ended up under the bar.
+            if !self.covered.contains(&s.m.id) && !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
                 s.raise();
             }
         }
