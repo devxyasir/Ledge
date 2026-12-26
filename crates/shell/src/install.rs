@@ -482,6 +482,29 @@ pub fn refresh_detect(st: &mut crate::state::State) {
     st.opencode_info = opencode_info();
     st.antigravity_detect = hook_detect(Tool::Antigravity);
     st.router.opencode_model = router_opencode_model();
+    st.limits_checked = util::now();
+    // Detail for the AI limits hover cards: version and where found,
+    // from files only (npm package.json, config folders). A tool that
+    // left no version file shows no version, never a guessed one.
+    let npm_version = |rel: &str, names: &[&str]| -> Option<String> {
+        let text = std::fs::read_to_string(folder("APPDATA", &format!(r"npm\node_modules\{rel}\package.json"))).ok()?;
+        ledge_core::router::package_version(&text, names)
+    };
+    let mut detail = std::collections::BTreeMap::new();
+    if let Some(v) = npm_version(r"@anthropic-ai\claude-code", &["@anthropic-ai/claude-code"]) {
+        detail.insert("claude", format!("{} {v}", tr("version")));
+    }
+    if let Some(v) = npm_version(r"@openai\codex", &["@openai/codex"]) {
+        detail.insert("codex", format!("{} {v} · {}", tr("version"), codex_home().display()));
+    }
+    if let Some(info) = &st.opencode_info {
+        let v = info.version.as_ref().map(|v| format!("{} {v} · ", tr("version"))).unwrap_or_default();
+        detail.insert("opencode", format!("{v}{}", info.path));
+    }
+    if antigravity_hooks().is_file() {
+        detail.insert("antigravity", antigravity_hooks().display().to_string());
+    }
+    st.agent_detail = detail;
 }
 
 /// The last thing a connected agent reported, in plain words, if anything:

@@ -138,7 +138,6 @@ pub struct Overlay {
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
-    thumbs_at: Option<Instant>,
     /// The line in the far corner of the bar's edge: a click shows the desktop.
     corner: Frame,
     corner_hot: bool,
@@ -227,7 +226,6 @@ impl Overlay {
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
-            thumbs_at: None,
             corner,
             corner_hot: false,
             corner_painted: None,
@@ -475,7 +473,7 @@ impl Overlay {
         }
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
-            self.pictures(motion);
+            self.pictures();
         }
         self.corner_spot(st);
         self.paint_corner(st);
@@ -520,7 +518,6 @@ impl Overlay {
             (None, None) => {}
         }
         if self.cargo.is_some() {
-            self.thumbs_at = None;
             let list = self.wanted_pictures();
             self.thumbs.show(&list, 9.0 * self.scale);
         }
@@ -561,18 +558,17 @@ impl Overlay {
         Some(px(r, self.scale).offset(self.m.x as f32, self.m.y as f32))
     }
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand.
-    fn pictures(&mut self, motion: Motion) {
+    /// They are shown at once, in the same refresh that opens or
+    /// updates the panel: registrations are pooled in `Thumbs`, so a
+    /// card hovered again revives its picture with no waiting, and a
+    /// panel that stays open keeps its pictures current through this
+    /// same path on every refresh. No timer is armed for them.
+    fn pictures(&mut self) {
         let list = self.wanted_pictures();
         if list.is_empty() {
             self.thumbs.clear();
-            self.thumbs_at = None;
-        } else if self.thumbs.same_sources(&list) {
-            // The same pictures, new places (a card dragged among its
-            // siblings): move them now, or they would trail the cards.
-            self.thumbs_at = None;
-            self.thumbs.show(&list, 9.0 * self.scale);
         } else {
-            self.thumbs_at = Some(Instant::now() + if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() });
+            self.thumbs.show(&list, 9.0 * self.scale);
         }
     }
     fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
@@ -1035,12 +1031,6 @@ impl Overlay {
             }
             keep
         });
-        if self.thumbs_at.is_some_and(|t| now >= t) {
-            self.thumbs_at = None;
-            let list = self.wanted_pictures();
-            self.thumbs.show(&list, 9.0 * self.scale);
-        }
-        soon(self.thumbs_at);
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
