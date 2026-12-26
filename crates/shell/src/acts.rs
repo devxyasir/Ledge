@@ -32,6 +32,13 @@ impl App {
         }
         match a {
             Act::None | Act::Slide(_) => {}
+            // From the keyboard or a screen reader; a press with the
+            // pointer is handled where it lands, so it can repeat.
+            Act::ScrollStep(dir) => {
+                if let Some(n) = self.screens.iter().position(|s| s.m.id == at.monitor) {
+                    let _ = self.screens[n].with(&self.st, self.motion, at.slot, |cx, s| s.page.scroll_step(cx, &s.what.clone(), dir));
+                }
+            }
             Act::Open(What::Menu(m)) => {
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(p) != Some(i))) {
@@ -42,8 +49,32 @@ impl App {
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
             Act::Open(w) => {
+                if matches!(w, What::Settings(_)) {
+                    self.st.settings_highlight = None;
+                }
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
                 self.open(w, Some(at.monitor), from)
+            }
+            Act::SettingsJump(page, label) => {
+                self.st.settings_highlight = Some(label);
+                self.open(What::Settings(page), Some(at.monitor), None);
+                // Bring the highlighted row into view once it is drawn.
+                self.reveal = true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::SettingsReset(page) => {
+                self.set(|c| c.reset_page(page.key()));
+                // The fields on the page show the reset values, not
+                // the drafts from before it.
+                self.prepare(&What::Settings(page));
+                self.dirty |= topic::VIEW;
+            }
+            Act::SettingsUndo => {
+                if let Some((page, snapshot)) = self.st.settings_snapshot.clone() {
+                    self.set(|c| *c = snapshot);
+                    self.prepare(&What::Settings(page));
+                }
+                self.dirty |= topic::VIEW;
             }
             Act::Toggle(w) => {
                 if self.is_open(&w, at.monitor) && !self.soft {
@@ -57,10 +88,13 @@ impl App {
 
             Act::App(id) => self.app(&id),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
-            Act::Launch(id) => self.launch(id, false),
-            Act::Admin(id) => self.launch(id, true),
-            Act::NewWindow(id) => self.launch(id, false),
+            // Launching, pinning, hiding and icons name the app, even
+            // when the click came from one profile's icon.
+            Act::Launch(id) => self.launch(ledge_core::profiles::app_of_group(&id).into(), false),
+            Act::Admin(id) => self.launch(ledge_core::profiles::app_of_group(&id).into(), true),
+            Act::NewWindow(id) => self.launch(ledge_core::profiles::app_of_group(&id).into(), false),
             Act::Pin(id) => {
+                let id = ledge_core::profiles::app_of_group(&id).to_string();
                 let mut v = self.st.pins().to_vec();
                 if !v.contains(&id) {
                     v.push(id);
@@ -68,6 +102,7 @@ impl App {
                 self.set(|c| c.bar.pins = Some(v));
             }
             Act::Unpin(id) => {
+                let id = ledge_core::profiles::app_of_group(&id).to_string();
                 let mut v = self.st.pins().to_vec();
                 v.retain(|p| *p != id);
                 self.set(|c| c.bar.pins = Some(v));
@@ -90,26 +125,33 @@ impl App {
                     jobs::uninstall(&self.link, a);
                 }
             }
-            Act::HideApp(id) => self.set(|c| c.bar.hidden_apps.push(id)),
+            Act::HideApp(id) => {
+                let id = ledge_core::profiles::app_of_group(&id).to_string();
+                self.set(|c| c.bar.hidden_apps.push(id))
+            }
             Act::ChooseIcon(id) => {
                 self.close(false);
-                jobs::choose_icon(&self.link, id);
+                jobs::choose_icon(&self.link, ledge_core::profiles::app_of_group(&id).into());
             }
-            Act::ResetIcon(id) => self.set(|c| {
-                c.bar.icons.remove(&id);
-            }),
+            Act::ResetIcon(id) => {
+                let id = ledge_core::profiles::app_of_group(&id).to_string();
+                self.set(|c| {
+                    c.bar.icons.remove(&id);
+                })
+            }
             Act::CloseApp(id) => {
                 for h in self.windows_of(&id) {
                     wins::close(h);
                 }
             }
             Act::EndTask(id) => {
-                let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)).map(|w| w.pid).collect();
+                let windows = self.windows_of(&id);
+                let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| windows.contains(&w.hwnd)).map(|w| w.pid).collect();
                 pids.sort_unstable();
                 pids.dedup();
                 let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
                 if failed > 0 {
-                    self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
+                    self.say(tr("Windows did not allow it"), &self.st.app_name(ledge_core::profiles::app_of_group(&id)));
                 }
             }
             Act::EndProcess(pid) => {
@@ -126,37 +168,81 @@ impl App {
                 self.after(Tick::Windows, 200);
             }
             Act::ClearRecent => {
-                if let Ok(appdata) = std::env::var("APPDATA") {
-                    let dir = std::path::Path::new(&appdata).join("Microsoft\\Windows\\Recent");
-                    if let Ok(entries) = std::fs::read_dir(&dir) {
-                        for e in entries.flatten() {
-                            if e.path().extension().is_some_and(|x| x == "lnk") {
-                                let _ = std::fs::remove_file(e.path());
-                            }
-                        }
-                    }
-                }
+                // The unpinned shortcuts go; pinned files stay pinned,
+                // and their cards stand from the settings alone.
+                apps::clear_recent(&self.st.cfg.search.pinned_files);
                 self.st.recent.clear();
-                self.say(tr("Recent files cleared"), "");
+                self.say(tr("Recent files cleared"), tr("Pinned files stay"));
                 self.dirty |= topic::VIEW;
             }
+            Act::PinRecent(path) => {
+                let mut pins = self.st.cfg.search.pinned_files.clone();
+                match ledge_core::recents::toggle_pin(&mut pins, &path) {
+                    Some(_) => self.set(|c| c.search.pinned_files = pins),
+                    None => self.say(tr("The pinned files are full"), tr("Unpin one first")),
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::ReopenClosed(id) => {
+                self.st.closed_apps.retain(|(a, _)| *a != id);
+                self.launch(id, false);
+            }
+            Act::OpenFolder(path) => {
+                // The folder came from an agent's event file: open it
+                // only when it really is a folder, never as a program
+                // or a link.
+                if std::path::Path::new(&path).is_dir() {
+                    self.expect();
+                    self.close(false);
+                    util::thread("open", move || {
+                        util::open(&path);
+                    });
+                } else {
+                    self.say(tr("That folder is not there"), &path);
+                }
+            }
             Act::ShowDesktop => {
+                // close(false) only puts our own panel/menu away; it does
+                // not touch the corner, its mask or the windows below.
                 self.close(false);
                 // The shell's own ToggleDesktop: it minimises everything, and
                 // the next click brings back what it put away. The bar stays.
-                if !wins::toggle_desktop() {
+                let done = wins::toggle_desktop();
+                crate::corner_log::trace(format!(
+                    "act show_desktop trial={} ok={} com_stage={} com_code=0x{:08x} manual={} restored={}",
+                    self.run.trial, done.ok, done.com_stage, done.com_code as u32, done.manual, done.restored
+                ));
+                if !done.ok {
                     self.say(tr("Show desktop did not work"), "");
                 }
                 self.after(Tick::Windows, 200);
             }
 
             Act::Media(c) => {
-                if c == media::Cmd::Toggle {
-                    // Do not wait for the player to answer.
-                    if let Some(t) = &mut self.st.track {
-                        (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
+                // Do not wait for the player to answer.
+                let flip = |t: &mut media::Track| (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
+                match &c {
+                    media::Cmd::Toggle => {
+                        if let Some(t) = &mut self.st.track {
+                            flip(t);
+                        }
+                        if let Some(t) = self.st.players.iter_mut().find(|t| self.st.track.as_ref().is_some_and(|c| c.app == t.app && c.nth == t.nth)) {
+                            flip(t);
+                        }
                         self.dirty |= topic::MEDIA;
                     }
+                    media::Cmd::For(app, nth, media::Control::Toggle) => {
+                        for t in self.st.players.iter_mut().filter(|t| &t.app == app && t.nth == *nth) {
+                            flip(t);
+                        }
+                        if let Some(t) = &mut self.st.track {
+                            if &t.app == app && t.nth == *nth {
+                                flip(t);
+                            }
+                        }
+                        self.dirty |= topic::MEDIA;
+                    }
+                    _ => {}
                 }
                 let _ = self.to.media.send(c);
             }
@@ -235,8 +321,21 @@ impl App {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
                 }
-                if let Some(link) = ledge_platform::agents::root().and_then(|r| ledge_platform::agents::link(&r, &id)) {
-                    self.act(Act::Url(link), at);
+                let agent = self.st.agents.iter().flatten().find(|a| a.id == id).cloned();
+                match agent {
+                    // A hook agent: back to the window it recorded, when
+                    // that window is still a known one. A stale or foreign
+                    // handle from an event file is never activated.
+                    Some(a) if a.source != "t3" => {
+                        if a.window != 0 && self.st.wins.iter().any(|w| w.hwnd == a.window as isize) {
+                            ledge_platform::wins::activate(a.window as isize);
+                        }
+                    }
+                    _ => {
+                        if let Some(link) = ledge_platform::agents::root().and_then(|r| ledge_platform::agents::link(&r, &id)) {
+                            self.act(Act::Url(link), at);
+                        }
+                    }
                 }
             }
             Act::NoteOpen(id) => {
@@ -373,6 +472,21 @@ impl App {
                 self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
             }
             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
+            Act::TrayPin(i) => {
+                if let Some(key) = self.st.tray.get(i).map(|t| t.key()) {
+                    let was = self.st.tray_pinned(i);
+                    let mut pins = self.st.cfg.bar.tray_pins.clone();
+                    if !ledge_core::tray_pins::toggle(&mut pins, &key) && !was {
+                        self.say(tr("The bar is full of pinned icons"), tr("Unpin one first"));
+                    }
+                    self.set(|c| c.bar.tray_pins = pins);
+                    self.dirty |= topic::TRAY | topic::VIEW;
+                }
+            }
+            Act::TrayPinMode => {
+                self.st.tray_pin_mode ^= true;
+                self.dirty |= topic::VIEW;
+            }
 
             Act::Wallpaper(p) => util::thread("set wallpaper", move || {
                 wallpaper::set(&p);
@@ -422,7 +536,7 @@ impl App {
                     Ok(()) => self.say("Claude Code", tr("Connected. The limits appear after its next answer.")),
                     Err(e) => self.say(tr("That did not work"), &e),
                 }
-                self.st.claude_ready = crate::install::claude_ready();
+                crate::install::refresh_detect(&mut self.st);
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
             Act::HookPreview(id, connect) => {
@@ -441,8 +555,9 @@ impl App {
                         Ok(()) => self.say(tool.name(), if connect { tr("Connected. It reports here while it works.") } else { tr("Disconnected. Only Ledge's entry was removed.") }),
                         Err(e) => self.say(tr("That did not work"), &e),
                     }
-                    self.st.opencode_ready = crate::install::hook_connected(ledge_core::hooks::Tool::OpenCode);
-                    self.st.antigravity_ready = crate::install::hook_connected(ledge_core::hooks::Tool::Antigravity);
+                    crate::install::refresh_detect(&mut self.st);
+                    // Its event files may have just been removed.
+                    self.after(crate::app::Tick::Agents, 0);
                 }
                 self.dirty |= topic::VIEW;
             }
@@ -450,42 +565,132 @@ impl App {
                 self.st.hook_preview = None;
                 self.dirty |= topic::VIEW;
             }
+            Act::RouterToggle => {
+                if self.st.router.on {
+                    self.router_turn_off();
+                } else {
+                    // On: look first. Missing shows the install options,
+                    // a first run shows the consent checklist, and only
+                    // then does Ledge start it and fetch the models.
+                    self.st.router.on = true;
+                    self.st.router.phase = ledge_core::router::Phase::Checking;
+                    self.st.router.busy = true;
+                    self.st.router.error.clear();
+                    self.st.router.copied_install = false;
+                    jobs::router_detect(&self.link);
+                }
+                self.dirty |= topic::VIEW;
+            }
             Act::RouterCheck => {
-                self.st.router.busy = true;
-                self.st.router.error.clear();
-                jobs::router_detect(&self.link);
+                // Look again while on, after installing or updating by
+                // hand. The answer lands in the same phase logic, so a
+                // now-good install goes to consent or straight to start.
+                if self.st.router.on && !self.st.router.busy {
+                    self.st.router.phase = ledge_core::router::Phase::Checking;
+                    self.st.router.busy = true;
+                    self.st.router.error.clear();
+                    self.st.router.copied_install = false;
+                    jobs::router_detect(&self.link);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterConfirm(which) => {
+                self.st.router.consent.toggle(which);
                 self.dirty |= topic::VIEW;
             }
             Act::RouterConsent => {
-                // The one consent that matters: only now may Ledge ask the
-                // router on 127.0.0.1 for its model list.
-                if let Some(found) = &self.st.router.found {
-                    if found.version.is_some_and(ledge_core::router::version_ok) {
-                        self.st.router.consented = true;
+                // The one consent that matters: all three confirmations
+                // and a new enough 9Router, and only now may Ledge start
+                // it on 127.0.0.1 and ask it for its model list.
+                self.router_start_now();
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterRetry => {
+                if self.st.router.on && !self.st.router.busy {
+                    if self.st.router.server_running {
+                        // The server is up; only the list failed (for
+                        // example the key was not set yet). Fetch again.
+                        self.st.router.phase = ledge_core::router::Phase::Starting;
                         self.st.router.busy = true;
                         self.st.router.error.clear();
-                        jobs::router_models(&self.link, found.port);
+                        jobs::router_models(&self.link);
+                    } else {
+                        self.router_start_now();
                     }
                 }
                 self.dirty |= topic::VIEW;
             }
+            Act::RouterCopyInstall => {
+                // Copy only, staying in Settings: installing is the
+                // user's own act, never a silent one by Ledge.
+                if self.copy(ledge_core::router::INSTALL_COMMAND) {
+                    self.st.router.copied_install = true;
+                    self.say("9Router", tr("Install command copied. Paste it in your own terminal; Ledge does not install it for you."));
+                }
+                self.dirty |= topic::VIEW;
+            }
             Act::RouterModel(model) => {
+                self.st.router.opencode_preview = crate::install::router_opencode_preview(&model);
                 self.st.router.chosen = Some(model);
                 self.dirty |= topic::VIEW;
             }
-            Act::RouterApply => {
-                let (port, model) = match (&self.st.router.found, &self.st.router.chosen) {
-                    (Some(f), Some(m)) if self.st.router.consented => (f.port, m.clone()),
-                    _ => (0, String::new()),
+            Act::RouterApplyOpenCode => {
+                // The design flow: provider.9router into opencode.json,
+                // exactly as previewed, backed up first, written atomically.
+                if self.st.router.consented {
+                    if let Some(model) = self.st.router.chosen.clone() {
+                        match crate::install::router_opencode_apply(&model) {
+                            Ok(previous) => {
+                                let already = self.st.cfg.agent.router_opencode_prev.is_some();
+                                self.set(|c| {
+                                    if !already {
+                                        c.agent.router_opencode_prev = Some(previous);
+                                    }
+                                    c.agent.router_opencode_model = model.clone();
+                                });
+                                self.st.router.opencode_model = crate::install::router_opencode_model();
+                                self.st.router.opencode_preview = crate::install::router_opencode_preview(&model);
+                                self.say("9Router", tr("OpenCode now uses 9Router on this PC. Restore in Settings puts the previous provider back."));
+                            }
+                            Err(e) => self.say(tr("That did not work"), &e),
+                        }
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterRestoreOpenCode => {
+                let previous = self.st.cfg.agent.router_opencode_prev.clone();
+                match crate::install::router_opencode_restore(previous.as_ref()) {
+                    Ok(()) => {
+                        self.set(|c| {
+                            c.agent.router_opencode_prev = None;
+                            c.agent.router_opencode_model.clear();
+                        });
+                        self.st.router.opencode_model = crate::install::router_opencode_model();
+                        if let Some(model) = self.st.router.chosen.clone() {
+                            self.st.router.opencode_preview = crate::install::router_opencode_preview(&model);
+                        }
+                        self.say("9Router", tr("OpenCode's previous provider settings are back."));
+                    }
+                    Err(e) => self.say(tr("That did not work"), &e),
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::RouterApplyAssistant => {
+                // The optional extra: Ledge's own assistant, labelled as
+                // such. It does not touch OpenCode or Claude Code.
+                let model = match &self.st.router.chosen {
+                    Some(m) if self.st.router.consented => m.clone(),
+                    _ => String::new(),
                 };
-                if port > 0 {
+                if !model.is_empty() {
                     // Back up the settings file first, then apply. The
                     // previous provider is kept in the settings for Restore.
                     let dir = util::data_dir();
                     let _ = std::fs::copy(dir.join("config.toml"), dir.join("config.before-9router.toml"));
                     let already = self.st.cfg.agent.router_on;
                     let mut outcome = Ok(());
-                    self.set(|c| match ledge_core::router::apply(&mut c.agent, port, &model) {
+                    self.set(|c| match ledge_core::router::apply(&mut c.agent, &model) {
                         Ok(prev) => {
                             if !already {
                                 c.agent.router_prev = Some(prev);
@@ -500,7 +705,7 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
-            Act::RouterRestore => {
+            Act::RouterRestoreAssistant => {
                 if let Some(prev) = self.st.cfg.agent.router_prev.clone() {
                     self.set(|c| {
                         ledge_core::router::restore(&mut c.agent, &prev);
@@ -510,17 +715,16 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
-            Act::RouterCancel => {
-                let found = self.st.router.found.take();
-                self.st.router = crate::state::RouterUi { checked: true, found, ..Default::default() };
-                self.dirty |= topic::VIEW;
-            }
             Act::LookForUpdate => self.look_for_update(),
+            // "Install update": the existing updater, signature gate and
+            // all. Not while a check or another install is running.
             Act::Update => {
-                if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
-                    self.st.update.stage = Stage::Fetching(0.0);
-                    self.dirty |= topic::UPDATE;
-                    crate::update::fetch(&self.link, r, self.run.trial);
+                if self.st.update.can_install() {
+                    if let Some(r) = self.st.update.newer().cloned() {
+                        self.st.update.stage = Stage::Fetching(0.0);
+                        self.dirty |= topic::UPDATE;
+                        crate::update::fetch(&self.link, r, self.run.trial);
+                    }
                 }
             }
             Act::ColorPicker => {
@@ -543,8 +747,14 @@ impl App {
         }
     }
 
+    /// The windows of one bar icon. A group key gives only that profile's
+    /// windows; an app id with no icon of its own (its icons are split
+    /// per profile) gives all of the app's.
     fn windows_of(&self, id: &str) -> Vec<isize> {
-        self.st.tasks.iter().find(|t| t.id == id).map(|t| t.windows.clone()).unwrap_or_default()
+        match self.st.tasks.iter().find(|t| t.id == id) {
+            Some(t) => t.windows.clone(),
+            None => self.st.tasks.iter().filter(|t| t.app == id).flat_map(|t| t.windows.iter().copied()).collect(),
+        }
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str) {
@@ -552,7 +762,7 @@ impl App {
         let front = w.iter().position(|h| *h == self.st.active);
         let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
         let Some(first) = w.first().copied() else {
-            return self.launch(id.to_string(), false);
+            return self.launch(ledge_core::profiles::app_of_group(id).into(), false);
         };
         match front.filter(|_| !away) {
             Some(i) if w.len() == 1 => {
@@ -613,10 +823,87 @@ impl App {
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
             let x = screen.m.x + (at.x * screen.scale).round() as i32;
             let y = screen.m.y + (at.y * screen.scale).round() as i32;
-            if c == tray::Click::Right && self.panel() == Some(&What::Quick(Quick::Main)) {
+            if c == tray::Click::Right && matches!(self.panel(), None | Some(What::Quick(Quick::Main))) {
+                // From quick settings, or from a pinned icon on the bar:
+                // either way the program's menu needs the foreground.
                 self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
             }
             tray::click(&t, c, x, y);
+        }
+    }
+    /// What 9Router detection last found, as the core state logic sees it.
+    pub fn router_found_state(&self) -> ledge_core::router::FoundState {
+        match &self.st.router.found {
+            Some(found) => ledge_core::router::found_state(found.installed, found.version),
+            None => ledge_core::router::FoundState::Missing,
+        }
+    }
+    /// Start 9Router and fetch its models, when the toggle is on, the
+    /// version gate passes and consent was given. Anything else is a
+    /// no-op: the phase on screen already says what is missing.
+    pub fn router_start_now(&mut self) {
+        let r = &self.st.router;
+        if !r.on || !ledge_core::router::can_start(self.router_found_state(), r.consent, r.consented) {
+            return;
+        }
+        let Some(program) = r.found.as_ref().map(|f| f.path.clone()) else { return };
+        self.st.router.consented = true;
+        self.st.router.phase = ledge_core::router::Phase::Starting;
+        self.st.router.busy = true;
+        self.st.router.error.clear();
+        jobs::router_start(&self.link, program);
+    }
+    /// Turning 9Router off: put back the previous OpenCode/assistant
+    /// config first (only what Ledge applied), then stop the server
+    /// Ledge started. A restore that fails keeps the toggle on with the
+    /// error shown, so nothing is left half-undone behind a dead switch.
+    /// A server the user started themselves is never stopped.
+    pub fn router_turn_off(&mut self) {
+        if self.st.router.opencode_model.is_some() {
+            let previous = self.st.cfg.agent.router_opencode_prev.clone();
+            match crate::install::router_opencode_restore(previous.as_ref()) {
+                Ok(()) => {
+                    self.set(|c| {
+                        c.agent.router_opencode_prev = None;
+                        c.agent.router_opencode_model.clear();
+                    });
+                    self.st.router.opencode_model = crate::install::router_opencode_model();
+                }
+                Err(e) => {
+                    self.st.router.phase = ledge_core::router::Phase::Failed;
+                    self.st.router.error = e;
+                    self.say(tr("That did not work"), tr("OpenCode's previous provider could not be put back, so 9Router stays on."));
+                    return;
+                }
+            }
+        }
+        if self.st.cfg.agent.router_on {
+            if let Some(prev) = self.st.cfg.agent.router_prev.clone() {
+                self.set(|c| {
+                    ledge_core::router::restore(&mut c.agent, &prev);
+                    c.agent.router_prev = None;
+                });
+            } else {
+                // Applied without a kept previous (an older settings
+                // file): at least stop claiming the router.
+                self.set(|c| c.agent.router_on = false);
+            }
+        }
+        // The tracked pid is Ledge's own by construction; asking the
+        // platform too covers turning off while it is still starting,
+        // before the start job has reported the pid back.
+        let pid = self.st.router.server_pid.take().or_else(ledge_platform::router::server_pid);
+        let stopped = ledge_platform::router::stop_ours(pid);
+        let was_running = self.st.router.server_running;
+        let found = self.st.router.found.take();
+        let consent = self.st.router.consent;
+        let consented = self.st.router.consented;
+        let opencode_model = self.st.router.opencode_model.take();
+        self.st.router = crate::state::RouterUi { checked: true, found, consent, consented, opencode_model, ..Default::default() };
+        if stopped {
+            self.say("9Router", tr("9Router is off. The server Ledge started was stopped and the previous config is back."));
+        } else if was_running {
+            self.say("9Router", tr("9Router is off in Ledge and the previous config is back. The server you started yourself is still running."));
         }
     }
     pub fn copy(&self, t: &str) -> bool {
@@ -649,7 +936,9 @@ impl App {
             Field::SettingsSearch => {
                 if let Some(hit) = ledge_core::settings_search::search(&text).first() {
                     let page = crate::views::settings::page_of(hit.page);
+                    self.st.settings_highlight = Some(hit.label);
                     self.open(What::Settings(page), None, None);
+                    self.reveal = true;
                 }
             }
             Field::Todo | Field::Agenda => {

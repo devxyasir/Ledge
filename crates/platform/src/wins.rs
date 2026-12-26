@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IDispatch, CLSCTX_ALL, COINIT_APARTMENTTHREADED, DISPATCH_FLAGS, DISPPARAMS};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, CLSCTX_ALL, COINIT_APARTMENTTHREADED, DISPATCH_FLAGS, DISPPARAMS};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
@@ -42,6 +42,19 @@ struct Owner {
     exe: String,
     pid: u32,
     profile: Option<crate::browsers::WindowProfile>,
+    /// The profile folder the evidence named, and where the answer
+    /// came from, for `profiles.log`.
+    folder: Option<String>,
+    source: &'static str,
+    /// When this was last read from the window and its process. A
+    /// browser window is read again now and then: its profile may
+    /// have been unknown at first (the command line unread, Local
+    /// State not written yet), renamed since, or the handle reused
+    /// by another process altogether.
+    tried: Instant,
+    /// The last line written to `profiles.log` for this window, so
+    /// the same answer is not written again on every list.
+    logged: String,
 }
 
 /// Remembers who owns which window, so listing them is cheap.
@@ -126,11 +139,29 @@ fn owner_of(h: HWND) -> Owner {
                 GetWindowThreadProcessId(c, Some(&mut pid));
             }
         }
-        let aumid = window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default();
+        // The window's own app id and its process's are kept apart:
+        // only the window's bare browser id means the default profile.
+        let (window_id, process_id) = (window_aumid(h).unwrap_or_default(), process_aumid(pid).unwrap_or_default());
+        let aumid = if window_id.is_empty() { process_id.clone() } else { window_id.clone() };
         let exe = process_path(pid).unwrap_or_default();
-        let profile = crate::browsers::window_profile(&exe, &aumid, pid);
-        Owner { aumid, exe, pid, profile }
+        let found = crate::browsers::window_profile(&exe, &window_id, &process_id, pid);
+        Owner { aumid, exe, pid, profile: found.profile, folder: found.folder, source: found.source, tried: Instant::now(), logged: String::new() }
     }
+}
+
+/// Whether a remembered owner should be read again: another process
+/// holds the handle now, the program was not known yet, or a browser
+/// window's profile answer is old (an unknown one is retried sooner
+/// than a known one, so a chip that failed at first still appears).
+fn owner_stale(o: &Owner, pid: u32) -> bool {
+    if o.pid != pid {
+        return true;
+    }
+    let browser = ledge_core::profiles::profile_browser(&o.exe).is_some();
+    if o.exe.is_empty() {
+        return o.tried.elapsed() > Duration::from_secs(5);
+    }
+    browser && o.tried.elapsed() > if o.profile.is_some() { Duration::from_secs(30) } else { Duration::from_secs(5) }
 }
 
 impl Lister {
@@ -145,7 +176,14 @@ impl Lister {
             let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
         }
         let mut owners = self.owners.borrow_mut();
-        let out: Vec<Win> = all
+        // One window as read, before the same-process fallback and the
+        // guest/private check have had their say.
+        struct Read {
+            win: Win,
+            folder: Option<String>,
+            source: &'static str,
+        }
+        let mut read: Vec<Read> = all
             .into_iter()
             .filter(|h| on_taskbar(*h))
             .filter_map(|h| {
@@ -153,11 +191,81 @@ impl Lister {
                 if t.is_empty() {
                     return None;
                 }
-                let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+                // A store app's frame belongs to another process than
+                // the app inside it (see `owner_of`); that difference
+                // alone is not a reused handle.
+                if class(h) == "ApplicationFrameWindow" {
+                    if let Some(o) = owners.get(&id(h)) {
+                        pid = o.pid;
+                    }
+                }
+                let o = owners.entry(id(h)).or_insert_with(|| owner_of(h));
+                if owner_stale(o, pid) {
+                    let logged = std::mem::take(&mut o.logged);
+                    *o = owner_of(h);
+                    o.logged = logged;
+                }
+                let o = o.clone();
                 let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
-                Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor, profile: o.profile })
+                Some(Read {
+                    win: Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor, profile: o.profile },
+                    folder: o.folder,
+                    source: o.source,
+                })
             })
             .collect();
+        // A browser window whose own evidence failed takes the profile
+        // its process's other windows stand in, when they all agree:
+        // one Chromium profile has one browser process. Its title is
+        // not matched against anything; a title names a page, not a
+        // person, so where the process says nothing the card wears
+        // the browser's name instead of a guessed profile.
+        let groups: Vec<Option<ledge_core::profiles::Group>> =
+            read.iter().map(|r| r.win.profile.as_ref().map(|p| ledge_core::profiles::Group { browser: p.browser.clone(), dir: p.dir.clone() })).collect();
+        let known: Vec<(u32, &str, Option<&ledge_core::profiles::Group>)> = read.iter().zip(&groups).map(|(r, g)| (r.win.pid, r.win.exe.as_str(), g.as_ref())).collect();
+        let inherited: Vec<Option<crate::browsers::WindowProfile>> = read
+            .iter()
+            .map(|r| {
+                if r.win.profile.is_some() || ledge_core::profiles::profile_browser(&r.win.exe).is_none() {
+                    return None;
+                }
+                let group = ledge_core::profiles::inherit_from_process(r.win.pid, &r.win.exe, &known)?;
+                read.iter().find_map(|d| d.win.profile.clone().filter(|p| p.browser == group.browser && p.dir.eq_ignore_ascii_case(&group.dir)))
+            })
+            .collect();
+        let mut out: Vec<Win> = Vec::with_capacity(read.len());
+        for (r, inherited) in read.drain(..).zip(inherited) {
+            let (mut win, mut folder, mut source) = (r.win, r.folder, r.source);
+            if win.profile.is_none() {
+                if let Some(p) = inherited {
+                    folder = Some(p.dir.clone());
+                    source = "process";
+                    win.profile = Some(p);
+                }
+            }
+            // A guest or private window runs in a profile's process
+            // but wears no profile name; its title says what it is,
+            // and titles change, so this is decided on every list.
+            if ledge_core::profiles::profile_browser(&win.exe).is_some_and(|b| ledge_core::profiles::private_title(b, &win.title)) {
+                win.profile = None;
+                source = "private-title";
+            }
+            // The profile log: one line per browser window, again only
+            // when the answer changes.
+            if ledge_core::profiles::profile_browser(&win.exe).is_some() {
+                let name = win.profile.as_ref().map(|p| p.name.as_str());
+                let key = format!("{}|{}|{}|{}|{}|{source}", win.exe, win.aumid, win.pid, folder.as_deref().unwrap_or("-"), name.unwrap_or("-"));
+                if let Some(o) = owners.get_mut(&win.hwnd) {
+                    if o.logged != key {
+                        o.logged = key;
+                        crate::browsers::log_resolution(&win.exe, &win.aumid, win.pid, win.hwnd, folder.as_deref(), name, source);
+                    }
+                }
+            }
+            out.push(win);
+        }
         let live: std::collections::HashSet<isize> = out.iter().map(|w| w.hwnd).collect();
         owners.retain(|h, _| live.contains(h));
         out
@@ -562,50 +670,130 @@ pub fn describe(exe: &str) -> String {
     read().unwrap_or_else(|| file_stem(exe))
 }
 
-/// Show the desktop, or bring everything back: the Windows shell's own
-/// ToggleDesktop, the same call the taskbar's corner makes. No key presses
-/// are simulated, and the shell remembers what it put away.
-pub fn toggle_desktop() -> bool {
-    unsafe {
-        // COM must be started on this thread first; without it the shell
-        // object silently does nothing on some machines.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // CLSID_Shell, the Shell.Application object.
-        const SHELL: GUID = GUID::from_u128(0x13709620_c279_11ce_a49e_444553540000);
-        let Ok(shell) = CoCreateInstance::<_, IDispatch>(&SHELL, None, CLSCTX_ALL) else { return false };
-        let name = w!("ToggleDesktop");
-        let mut dispid = 0i32;
-        if shell.GetIDsOfNames(&GUID::zeroed(), &name, 1, 0, &mut dispid).is_err() {
-            return false;
-        }
-        let params = DISPPARAMS::default();
-        if shell.Invoke(dispid, &GUID::zeroed(), 0, DISPATCH_FLAGS(1), &params, None, None, None).is_ok() {
-            return true;
-        }
-    }
-    manual_toggle_desktop()
+/// What a show-desktop toggle did, for the corner trace log. No window
+/// titles or program names, only counts and the COM result.
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopToggle {
+    pub ok: bool,
+    /// Where the shell call stopped: "ok", or the step that failed.
+    pub com_stage: &'static str,
+    /// That step's HRESULT (`0` when the shell call worked).
+    pub com_code: i32,
+    /// Windows the by-hand fallback put away or brought back; `0` when
+    /// the shell call worked, or when there was nothing to move.
+    pub manual: usize,
+    /// The fallback brought windows back rather than putting them away.
+    pub restored: bool,
 }
 
-/// Fallback if the shell object refuses: minimise every visible window and
-/// remember them; the next click restores exactly those.
-fn manual_toggle_desktop() -> bool {
+/// Show the desktop, or bring everything back: the Windows shell's own
+/// ToggleDesktop, the same call the taskbar's corner makes. No key presses
+/// are simulated, and the shell remembers what it put away. Every way the
+/// shell call can fail falls through to doing it by hand.
+pub fn toggle_desktop() -> DesktopToggle {
+    match shell_toggle_desktop() {
+        Ok(()) => DesktopToggle { ok: true, com_stage: "ok", com_code: 0, manual: 0, restored: false },
+        Err((com_stage, com_code)) => {
+            let (manual, restored, ok) = manual_toggle_desktop();
+            DesktopToggle { ok, com_stage, com_code, manual, restored }
+        }
+    }
+}
+
+fn shell_toggle_desktop() -> std::result::Result<(), (&'static str, i32)> {
+    unsafe {
+        // COM must be started on this thread first; without it the shell
+        // object silently does nothing on some machines. S_OK and S_FALSE
+        // (already started, as the app's own STA start leaves it) both
+        // count, and each is balanced by CoUninitialize below once the
+        // shell object is gone. A thread already in another apartment
+        // (RPC_E_CHANGED_MODE) cannot take this call: say so, and the
+        // by-hand fallback runs instead of a silent nothing.
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if init.is_err() {
+            return Err(("CoInitializeEx", init.0));
+        }
+        let called = (|| {
+            // CLSID_Shell, the Shell.Application object.
+            const SHELL: GUID = GUID::from_u128(0x13709620_c279_11ce_a49e_444553540000);
+            let shell = CoCreateInstance::<_, IDispatch>(&SHELL, None, CLSCTX_ALL).map_err(|e| ("CoCreateInstance", e.code().0))?;
+            let name = w!("ToggleDesktop");
+            let mut dispid = 0i32;
+            shell.GetIDsOfNames(&GUID::zeroed(), &name, 1, 0, &mut dispid).map_err(|e| ("GetIDsOfNames", e.code().0))?;
+            let params = DISPPARAMS::default();
+            shell.Invoke(dispid, &GUID::zeroed(), 0, DISPATCH_FLAGS(1), &params, None, None, None).map_err(|e| ("Invoke", e.code().0))
+        })();
+        CoUninitialize();
+        called
+    }
+}
+
+/// Windows of the shell itself, never to be put away by hand. File
+/// Explorer windows are not in here: they belong to explorer.exe too, but
+/// they are ordinary windows and the shell's own call minimises them.
+fn shell_window(h: HWND) -> bool {
+    matches!(
+        class(h).as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TrayNotifyWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "ShellExperienceHost"
+            | "StartMenuExperienceHost"
+            | "SearchHost"
+            | "TextInputHost"
+    )
+}
+
+/// Fallback if the shell object refuses: minimise the windows the taskbar
+/// would show and remember them; the next click restores exactly those.
+/// Our own windows, the taskbar, the desktop and tool windows are left
+/// alone, as the shell's own call leaves them. Returns how many windows
+/// moved, whether they came back, and whether it worked.
+fn manual_toggle_desktop() -> (usize, bool, bool) {
     use std::sync::Mutex;
     static PUT_AWAY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-    let mut put = PUT_AWAY.lock().unwrap();
+    let mut put = PUT_AWAY.lock().unwrap_or_else(|e| e.into_inner());
     if !put.is_empty() {
-        for h in put.drain(..) {
+        // Bring them back in the reverse of the order they were put away,
+        // so the one that was in front ends in front again. Only what is
+        // still put away: one brought back by hand and maximised since
+        // must not be shrunk by restoring it again, and one that refuses
+        // to come back stays on the list for the next click.
+        let (mut back, mut left, mut front_most) = (0usize, Vec::new(), None);
+        for h in put.drain(..).rev() {
             unsafe {
-                let _ = ShowWindow(hwnd(h), SW_RESTORE);
+                if IsWindow(Some(hwnd(h))).as_bool() && IsIconic(hwnd(h)).as_bool() {
+                    let _ = ShowWindow(hwnd(h), SW_RESTORE);
+                    if IsIconic(hwnd(h)).as_bool() {
+                        left.push(h);
+                    } else {
+                        back += 1;
+                        front_most = Some(h);
+                    }
+                }
             }
         }
-        return true;
+        left.reverse();
+        *put = left;
+        if let Some(h) = front_most {
+            front(h);
+        }
+        return (back, true, back > 0 || put.is_empty());
     }
     extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         unsafe {
             let put = &mut *(l.0 as *mut Vec<isize>);
-            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetWindowTextLengthW(h) > 0 {
+            if on_taskbar(h) && !shell_window(h) && !IsIconic(h).as_bool() && pid(h) != GetCurrentProcessId() {
                 let _ = ShowWindow(h, SW_MINIMIZE);
-                put.push(id(h));
+                // Only remember what really went away: a window running
+                // as administrator refuses, and remembering it would make
+                // the next click "restore" a window that never left.
+                if IsIconic(h).as_bool() {
+                    put.push(id(h));
+                }
             }
         }
         TRUE
@@ -613,7 +801,8 @@ fn manual_toggle_desktop() -> bool {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut *put as *mut Vec<isize> as isize));
     }
-    !put.is_empty()
+    // Nothing to put away means the desktop is already showing.
+    (put.len(), false, true)
 }
 
 #[cfg(test)]
