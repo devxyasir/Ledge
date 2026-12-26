@@ -78,6 +78,8 @@ fn main() {
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
+        // Run by a connected coding agent; always exits 0, never blocks it.
+        "--agent-hook" => install::agent_hook(arg(1), arg(2)),
         "--version" => println!("{} {}", ledge_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {

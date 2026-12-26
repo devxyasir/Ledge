@@ -47,7 +47,7 @@ pub enum Msg {
     /// What is pinned to the Windows taskbar.
     Pins(Vec<ledge_core::tasks::Shortcut>),
     Name(String, String),
-    Recent(Vec<(String, String)>),
+    Recent(Vec<(String, String, i64)>),
     Files(String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
@@ -71,6 +71,10 @@ pub enum Msg {
     AgentReply(Result<ledge_core::agent::Reply, String>),
     Voice(os::mic::Event),
     Transcript(Result<String, String>),
+    /// 9Router detection finished: where it is, or not found.
+    RouterFound(Option<os::router::Found>),
+    /// 9Router's model list, fetched after consent, or why not.
+    RouterModels(Result<Vec<String>, String>),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -502,7 +506,7 @@ pub fn agent_chat(link: &Link, cfg: ledge_core::agent::AgentCfg, history: Vec<(b
                 return Err(p.to_string());
             }
             let key = agent_key(&cfg);
-            if key.is_none() && cfg.provider != ledge_core::agent::Provider::Ollama {
+            if key.is_none() && cfg.provider != ledge_core::agent::Provider::Ollama && !cfg.router_on {
                 return Err(tr("No API key yet. Add one in Settings, under AI agent.").to_string());
             }
             let body = ledge_core::agent::request(&cfg, &history).to_string();
@@ -619,4 +623,17 @@ pub fn speak(cfg: &ledge_core::agent::AgentCfg, text: String) {
             let _ = std::process::Command::new(prog).args(args).output();
         }
     });
+}
+
+/// Look for 9Router on this PC. Runs `9router --version` when found; the
+/// model list is a separate job, only after the user consents.
+pub fn router_detect(link: &Link) {
+    let link = link.clone();
+    thread("9router", move || link.send(Msg::RouterFound(os::router::detect())));
+}
+
+/// Fetch the model list from 127.0.0.1. Consent happens before this is called.
+pub fn router_models(link: &Link, port: u16) {
+    let link = link.clone();
+    thread("9router-models", move || link.send(Msg::RouterModels(os::router::models(port))));
 }

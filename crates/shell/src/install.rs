@@ -276,3 +276,183 @@ pub fn claude_line() {
     }
     println!("{out}");
 }
+
+// Coding-agent hooks: OpenCode and Antigravity tell Ledge what they are doing
+// by running `ledge --agent-hook <tool> <event>`. Connecting is always a
+// two-step the user confirms: preview the change, then apply it. The config
+// file is backed up first and written atomically; disconnect removes only
+// Ledge's own entry. Claude Code above is untouched by all of this.
+
+use ledge_core::hooks::{self, Tool};
+
+fn opencode_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("LEDGE_OPENCODE_HOME") {
+        return p.into();
+    }
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(p) if !p.is_empty() => PathBuf::from(p).join("opencode"),
+        _ => folder("USERPROFILE", r".config\opencode"),
+    }
+}
+fn antigravity_hooks() -> PathBuf {
+    if let Some(p) = std::env::var_os("LEDGE_ANTIGRAVITY_HOOKS") {
+        return p.into();
+    }
+    folder("USERPROFILE", r".gemini\config\hooks.json")
+}
+fn hook_config(tool: Tool) -> PathBuf {
+    match tool {
+        Tool::OpenCode => opencode_dir().join("opencode.json"),
+        Tool::Antigravity => antigravity_hooks(),
+    }
+}
+fn opencode_plugin_file() -> PathBuf {
+    opencode_dir().join("plugins").join("ledge.js")
+}
+/// Where the status files land: `%LOCALAPPDATA%\Ledge\agents\<tool>.json`.
+fn agent_status_file(tool: Tool) -> PathBuf {
+    util::data_dir().join("agents").join(format!("{}.json", tool.id()))
+}
+fn read_opt(p: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(p) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+fn hook_command(tool: Tool) -> String {
+    // Antigravity runs hooks through cmd.exe on Windows; forward slashes and
+    // quotes around a spaced path work there.
+    let path = util::short_path(&exe()).replace('\\', "/");
+    let path = if path.contains(' ') { format!("\"{path}\"") } else { path };
+    format!("{path} --agent-hook {}", tool.id())
+}
+/// The config text after connecting or disconnecting, without writing it.
+fn hook_after(tool: Tool, connect: bool) -> Result<Option<String>, String> {
+    let p = hook_config(tool);
+    let before = read_opt(&p)?;
+    let bad = |e: String| format!("{}: {e}. {}", p.display(), tr("Nothing was changed."));
+    match (tool, connect) {
+        (Tool::OpenCode, true) => {
+            let plugin = opencode_plugin_file().to_string_lossy().replace('\\', "/");
+            hooks::opencode_connect(before.as_deref(), &plugin).map(Some).map_err(bad)
+        }
+        (Tool::OpenCode, false) => match before {
+            Some(t) => hooks::opencode_disconnect(&t).map_err(bad),
+            None => Ok(None),
+        },
+        (Tool::Antigravity, true) => hooks::antigravity_connect(before.as_deref(), &hook_command(tool)).map(Some).map_err(bad),
+        (Tool::Antigravity, false) => match before {
+            Some(t) => hooks::antigravity_disconnect(&t).map_err(bad),
+            None => Ok(None),
+        },
+    }
+}
+
+pub fn hook_connected(tool: Tool) -> bool {
+    let Ok(Some(text)) = read_opt(&hook_config(tool)) else { return false };
+    match tool {
+        Tool::OpenCode => hooks::opencode_connected(&text) && std::fs::read_to_string(opencode_plugin_file()).is_ok_and(|js| js.contains(hooks::PLUGIN_MARKER)),
+        Tool::Antigravity => hooks::antigravity_connected(&text),
+    }
+}
+
+/// The last thing a connected agent reported, in plain words, if anything.
+pub fn hook_status(tool: Tool) -> Option<String> {
+    let text = std::fs::read_to_string(agent_status_file(tool)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let phase = v["phase"].as_str()?;
+    let word = match phase {
+        "working" => tr("working"),
+        "needs-you" => tr("needs you"),
+        "done" => tr("done"),
+        "failed" => tr("failed"),
+        _ => phase,
+    };
+    Some(word.into())
+}
+
+/// Step one: show exactly what would change. Nothing is written.
+pub fn hook_preview(tool: Tool, connect: bool) -> Result<String, String> {
+    let p = hook_config(tool);
+    let before = read_opt(&p)?.unwrap_or_default();
+    let after = hook_after(tool, connect)?;
+    let mut out = format!("{}\n{}", p.display(), hooks::diff_preview(&before, after.as_deref().unwrap_or(&before)));
+    if tool == Tool::OpenCode {
+        out += &format!("\n{} {}", if connect { tr("Also writes the plugin file:") } else { tr("Also removes the plugin file:") }, opencode_plugin_file().display());
+    }
+    out += &format!("\n{}", tr("A backup of the file is kept beside it before anything is written."));
+    Ok(out)
+}
+
+fn stamp() -> String {
+    let secs = util::local_now();
+    let d = ledge_core::date::Date::of(secs);
+    let t = secs.rem_euclid(86400);
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", d.y, d.m, d.d, t / 3600, t % 3600 / 60, t % 60)
+}
+/// Copy `p` to its backup name before we change it. No file, no backup.
+fn back_up(p: &Path) -> Result<(), String> {
+    if !p.exists() {
+        return Ok(());
+    }
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let to = p.with_file_name(hooks::backup_name(&name, &stamp()));
+    std::fs::copy(p, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(())
+}
+
+/// Step two: apply what the preview showed.
+pub fn hook_apply(tool: Tool, connect: bool) -> Result<(), String> {
+    let p = hook_config(tool);
+    if connect {
+        // The tool's own folder must exist: connecting a program that is not
+        // installed would only litter the profile.
+        let home = match tool {
+            Tool::OpenCode => opencode_dir(),
+            Tool::Antigravity => folder("USERPROFILE", ".gemini"),
+        };
+        if std::env::var_os("LEDGE_OPENCODE_HOME").is_none() && std::env::var_os("LEDGE_ANTIGRAVITY_HOOKS").is_none() && !home.is_dir() {
+            return Err(format!("{} {}", tool.name(), tr("was not found on this computer")));
+        }
+    }
+    // Refuse to overwrite a plugin file that is not ours, before any write.
+    let plugin = opencode_plugin_file();
+    if tool == Tool::OpenCode && connect {
+        if let Ok(js) = std::fs::read_to_string(&plugin) {
+            if !js.contains(hooks::PLUGIN_MARKER) {
+                return Err(format!("{}: {}", plugin.display(), tr("already exists and is not Ledge's, so it was left alone")));
+            }
+        }
+    }
+    let after = hook_after(tool, connect)?;
+    if let Some(text) = after {
+        back_up(&p)?;
+        write_atomic(&p, text.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    if tool == Tool::OpenCode {
+        if connect {
+            let exe_path = exe().to_string_lossy().into_owned();
+            write_atomic(&plugin, hooks::opencode_plugin(&exe_path).as_bytes()).map_err(|e| format!("{}: {e}", plugin.display()))?;
+        } else if std::fs::read_to_string(&plugin).is_ok_and(|js| js.contains(hooks::PLUGIN_MARKER)) {
+            let _ = std::fs::remove_file(&plugin);
+        }
+    }
+    Ok(())
+}
+
+/// The hook itself, run by the coding agent: remember the state, answer with
+/// an empty decision, and always succeed. A hook must never block the agent,
+/// so every failure here is silent and the exit code stays 0.
+pub fn agent_hook(tool_id: &str, event: &str) {
+    let Some(tool) = Tool::from_id(tool_id) else { return };
+    let mut input = String::new();
+    let _ = std::io::stdin().take(64 * 1024).read_to_string(&mut input);
+    let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    let cwd = v["cwd"].as_str().or_else(|| v["workspacePaths"][0].as_str()).unwrap_or("").to_string();
+    let session = v["conversationId"].as_str().or_else(|| v["sessionID"].as_str()).unwrap_or("").to_string();
+    let text = hooks::status_json(tool, event, &cwd, &session, util::now());
+    let _ = write_atomic(&agent_status_file(tool), text.as_bytes());
+    // Antigravity reads a decision from stdout; empty means "allow".
+    println!("{{}}");
+}
