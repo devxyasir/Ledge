@@ -39,6 +39,8 @@ pub enum What {
     Quick(Quick),
     Widget(Island),
     Weather,
+    /// The season card: pick a season, or let the weather and date.
+    Seasons,
     /// The windows of one app.
     Windows(String),
     /// One of them, taken from there by the pointer.
@@ -81,6 +83,7 @@ pub enum Page {
     General,
     Look,
     Bar,
+    Seasons,
     Home,
     Windows,
     Search,
@@ -93,8 +96,8 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 13] =
-        [Page::Look, Page::Bar, Page::Home, Page::Windows, Page::Search, Page::Keys, Page::Agents, Page::Ai, Page::Feeds, Page::Alerts, Page::General, Page::Privacy, Page::About];
+    pub const ALL: [Page; 14] =
+        [Page::Look, Page::Bar, Page::Seasons, Page::Home, Page::Windows, Page::Search, Page::Keys, Page::Agents, Page::Ai, Page::Feeds, Page::Alerts, Page::General, Page::Privacy, Page::About];
     /// The key the settings search catalogue and `Config::reset_page`
     /// know this page by.
     pub fn key(self) -> &'static str {
@@ -102,6 +105,7 @@ impl Page {
             Page::General => "general",
             Page::Look => "look",
             Page::Bar => "bar",
+            Page::Seasons => "seasons",
             Page::Home => "home",
             Page::Windows => "windows",
             Page::Search => "search",
@@ -578,6 +582,17 @@ pub struct State {
     pub tray_pin_mode: bool,
 
     pub weather: Option<Weather>,
+    /// The season `Auto` (or the hand) settled on, and why; `None`
+    /// is Normal. Kept current by the app, read by the card, the
+    /// settings page and the bar's own decoration.
+    pub season: Option<ledge_core::seasons::Season>,
+    pub season_reason: ledge_core::seasons::Reason,
+    /// Screens the season is actually standing on right now: not
+    /// paused there, so the bar islands there wear their decoration.
+    pub season_on: Vec<isize>,
+    /// Particles on one screen, the pool cap, the estimated bytes
+    /// and how many screens: what Settings and the log report.
+    pub season_counts: (usize, usize, usize, usize),
     pub towns: Vec<Town>,
     pub events: Vec<Event>,
     pub own: Vec<OwnEvent>,
@@ -776,6 +791,10 @@ impl State {
             tray: vec![],
             tray_pin_mode: false,
             weather: None,
+            season: None,
+            season_reason: ledge_core::seasons::Reason::Manual,
+            season_on: vec![],
+            season_counts: (0, ledge_core::seasons::POOL_CAP, 0, 0),
             towns: vec![],
             events: vec![],
             own: vec![],
