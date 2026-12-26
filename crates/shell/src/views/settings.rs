@@ -7,6 +7,7 @@ use ledge_core::config::*;
 use ledge_core::date::{minutes, Date};
 use ledge_core::i18n::{long_date, plural, tr};
 use ledge_core::release::{UpdateStatus, Version};
+use ledge_core::seasons::{Hemisphere, Intensity, Mode as SeasonMode, Where as SeasonWhere};
 use ledge_core::usage::seats;
 use ledge_core::{rect, Rect};
 use std::rc::Rc;
@@ -22,6 +23,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Look")),
         Page::Bar => (g::APPS, tr("Bar")),
+        Page::Seasons => (g::LEAF, tr("Seasons")),
         Page::Home => (g::HOME, tr("Home panel")),
         Page::Windows => (g::WINDOW, tr("Windows & previews")),
         Page::Search => (g::SEARCH, tr("Start and search")),
@@ -40,6 +42,7 @@ pub fn page_of(key: &str) -> Page {
     match key {
         "look" => Page::Look,
         "bar" => Page::Bar,
+        "seasons" => Page::Seasons,
         "home" => Page::Home,
         "windows" => Page::Windows,
         "search" => Page::Search,
@@ -56,7 +59,7 @@ pub fn page_of(key: &str) -> Page {
 
 /// The navigation, grouped. Every page is in exactly one group.
 const GROUPS: &[(&str, &[Page])] = &[
-    ("Appearance", &[Page::Look, Page::Bar, Page::Home]),
+    ("Appearance", &[Page::Look, Page::Bar, Page::Seasons, Page::Home]),
     ("Windows and apps", &[Page::Windows, Page::Search, Page::Keys]),
     ("Smart", &[Page::Agents, Page::Ai, Page::Feeds, Page::Alerts]),
     ("System", &[Page::General, Page::Privacy, Page::About]),
@@ -782,6 +785,49 @@ fn rows(l: &mut List, p: Page) {
             );
             l.section(tr("Cards"));
             l.toggle(tr("Close button"), tr("On each preview card. Middle click on a card closes its window either way"), cfg.windows.close_button, |c| c.windows.close_button ^= true);
+        }
+        Page::Seasons => {
+            l.section(tr("The season"));
+            l.pick(
+                tr("Season"),
+                &super::seasons::detected_line(st),
+                picks!(cfg.seasons.mode, seasons.mode; tr("Normal") => SeasonMode::Normal, tr("Spring") => SeasonMode::Spring, tr("Summer") => SeasonMode::Summer, tr("Autumn") => SeasonMode::Autumn, tr("Winter") => SeasonMode::Winter, tr("Auto") => SeasonMode::Auto),
+            );
+            if cfg.seasons.mode == SeasonMode::Auto && cfg.weather.town.is_none() {
+                l.button(
+                    tr("Auto follows the date"),
+                    tr("Set up the weather and Auto follows that too. Nothing is fetched for the season alone"),
+                    tr("Weather settings"),
+                    Act::Open(What::Settings(Page::Feeds)),
+                );
+            }
+            l.pick(tr("How much falls"), "", picks!(cfg.seasons.intensity, seasons.intensity; tr("Light") => Intensity::Light, tr("Medium") => Intensity::Medium, tr("Heavy") => Intensity::Heavy));
+            l.pick(
+                tr("Where it stands"),
+                tr("On the desktop it stays behind your windows; above windows it falls over them, under the bar"),
+                picks!(cfg.seasons.place, seasons.place; tr("On the desktop") => SeasonWhere::Desktop, tr("Above windows") => SeasonWhere::AboveAll),
+            );
+            l.pick(
+                tr("Hemisphere"),
+                tr("Which half of the year each season falls in, for Auto by date"),
+                picks!(cfg.seasons.hemisphere, seasons.hemisphere; tr("Northern") => Hemisphere::North, tr("Southern") => Hemisphere::South),
+            );
+            l.section(tr("What shows"));
+            l.toggle(tr("Falling things"), tr("Snow, petals, motes and fireflies, or leaves, in three depths"), cfg.seasons.particles, |c| c.seasons.particles ^= true);
+            l.toggle(tr("Corner decorations"), tr("Piles, grass, sand and shells in the bottom corners"), cfg.seasons.piles, |c| c.seasons.piles ^= true);
+            l.toggle(tr("Bar decorations"), tr("A cap of the season along the top of each island"), cfg.seasons.caps, |c| c.seasons.caps ^= true);
+            l.toggle(tr("Edge tint"), tr("Soft light of the season at the screen's edges"), cfg.seasons.tint, |c| c.seasons.tint ^= true);
+            l.toggle(tr("Snowman"), tr("In a bottom corner, in winter"), cfg.seasons.snowman, |c| c.seasons.snowman ^= true);
+            l.toggle(tr("Butterfly"), tr("Crosses the screen now and then, in spring"), cfg.seasons.butterfly, |c| c.seasons.butterfly ^= true);
+            l.section(tr("What it costs"));
+            let (per, cap, bytes, screens) = st.season_counts;
+            let cost = if st.season.is_some() {
+                format!("{} {}, {} {}, {:.1} {} {} {}", per, tr("falling on each screen, pool cap"), cap, tr("estimated"), bytes as f32 / 1048576.0, tr("MB across"), screens, tr("screens"))
+            } else {
+                tr("Normal: no season window, no timer, nothing held").into()
+            };
+            l.note(&cost);
+            l.note(tr("The season pauses for a full-screen app or game, the battery saver, a locked screen and a dark display. With Windows animation effects off, only the still decorations stand. Everything that falls is moved by the Windows compositor; the estimate counts Ledge's own visuals, not the compositor's share."));
         }
         Page::Home => {
             l.section(tr("What the pill opens"));
