@@ -232,6 +232,13 @@ pub struct App {
     pins_were: Vec<String>,
     /// The microphone, while the user has it switched on.
     pub mic: Option<os::mic::Mic>,
+    /// The microphone was opened only for the Settings speech test, so it
+    /// closes again when the test ends, whatever the settings say.
+    pub voice_test_mic: bool,
+    /// Cancels the running install; settings as they were before it, for
+    /// putting back if the install or the configuring fails.
+    pub setup_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub setup_before: Option<ledge_core::agent::AgentCfg>,
     quit: bool,
 }
 
@@ -324,6 +331,9 @@ impl App {
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             mic: None,
+            voice_test_mic: false,
+            setup_cancel: None,
+            setup_before: None,
             quit: false,
         };
         a.tidy();
@@ -1072,9 +1082,9 @@ impl App {
                 st.github = v;
                 self.dirty |= topic::GITHUB;
             }
-            Msg::Limits(accounts, found) => {
-                if st.accounts != accounts || st.found != found {
-                    (st.accounts, st.found) = (accounts, found);
+            Msg::Limits(accounts, stats, found) => {
+                if st.accounts != accounts || st.agent_stats != stats || st.found != found {
+                    (st.accounts, st.agent_stats, st.found) = (accounts, stats, found);
                     self.dirty |= topic::LIMITS;
                 }
                 self.limits();
@@ -1132,8 +1142,14 @@ impl App {
             }),
             Msg::Picked(p) => self.picked(p),
             Msg::AgentReply(out) => self.agent_reply(out),
+            Msg::ScreenReply(generation, out) => self.screen_reply(generation, out),
             Msg::Voice(e) => self.voice_event(e),
             Msg::Transcript(out) => self.transcript(out),
+            Msg::VoicePreview(out) => self.voice_preview_done(out),
+            Msg::VoiceTestTranscript(out) => self.voice_test_done(out),
+            Msg::SetupProgress(item, stage, done, total) => self.setup_progress(item, stage, done, total),
+            Msg::SetupLog(line) => self.setup_log(line),
+            Msg::SetupDone(item, out) => self.setup_done(item, out),
             Msg::RouterFound(found) => {
                 self.st.router.checked = true;
                 self.st.router.found = found;
@@ -1530,6 +1546,16 @@ impl App {
         }
         self.covered = covered;
         self.aside();
+        // Keep the overlay topmost over a maximised browser: activation
+        // raises it, but a window activated without a shell notice (or
+        // one that raises itself) would otherwise sit over the corner
+        // line, which then paints but never takes the click. A tray
+        // app's own popup stays free to appear over Quick settings.
+        for s in &self.screens {
+            if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                s.raise();
+            }
+        }
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
@@ -1750,7 +1776,10 @@ impl App {
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
-            What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
+            What::Widget(Island::Ai) => {
+                crate::install::refresh_detect(&mut self.st);
+                self.after(Tick::Limits, 0);
+            }
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
                 self.screen_time();
@@ -1779,6 +1808,7 @@ impl App {
                 self.st.agent_key_saved = os::creds::has_key();
                 self.st.autostart = crate::install::autostart();
                 crate::install::refresh_detect(&mut self.st);
+                self.setup_refresh();
             }
             _ => {}
         }
@@ -2231,6 +2261,11 @@ impl App {
         }
         if was.agent != now.agent {
             self.sync_mic();
+            // Switching the assistant or the screen agent off stops a
+            // screen task at once, like the panel's Stop button.
+            if (was.agent.screen_agent && !now.agent.screen_agent) || (was.agent.enabled && !now.agent.enabled) {
+                self.agent_stop();
+            }
         }
         // A voice-engine picker fills the command field under it: show the
         // new command at once, or the old draft would overwrite the pick
