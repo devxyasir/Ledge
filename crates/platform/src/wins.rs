@@ -32,6 +32,8 @@ pub struct Win {
     pub pid: u32,
     pub minimized: bool,
     pub monitor: isize,
+    /// The browser profile this window belongs to, when known honestly.
+    pub profile: Option<crate::browsers::WindowProfile>,
 }
 
 #[derive(Clone)]
@@ -39,6 +41,7 @@ struct Owner {
     aumid: String,
     exe: String,
     pid: u32,
+    profile: Option<crate::browsers::WindowProfile>,
 }
 
 /// Remembers who owns which window, so listing them is cheap.
@@ -123,7 +126,10 @@ fn owner_of(h: HWND) -> Owner {
                 GetWindowThreadProcessId(c, Some(&mut pid));
             }
         }
-        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+        let aumid = window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default();
+        let exe = process_path(pid).unwrap_or_default();
+        let profile = crate::browsers::window_profile(&exe, &aumid, pid);
+        Owner { aumid, exe, pid, profile }
     }
 }
 
@@ -149,7 +155,7 @@ impl Lister {
                 }
                 let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
                 let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
-                Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor })
+                Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor, profile: o.profile })
             })
             .collect();
         let live: std::collections::HashSet<isize> = out.iter().map(|w| w.hwnd).collect();
