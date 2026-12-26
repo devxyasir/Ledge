@@ -248,7 +248,7 @@ pub fn event_json(source: &str, event: &str, status: Option<&str>, cwd: &str, se
     let crate::agents::EventOutcome::Shows(phase) = crate::agents::event_outcome(event, status) else {
         return None;
     };
-    if !matches!(source, "claude" | "opencode" | "antigravity") {
+    if !matches!(source, "claude" | "codex" | "opencode" | "antigravity") {
         return None;
     }
     let v = json!({
@@ -312,6 +312,32 @@ pub fn claude_state(settings: Option<&str>, exes: &[&str]) -> Detect {
         Detect::Connected
     } else {
         Detect::NeedsRepair
+    }
+}
+
+/// Codex, read-only: Ledge never writes Codex's files. Connected means
+/// a hook command in `hooks.json` (or the `[hooks]` table of
+/// `config.toml`, handed over as text) already calls this copy of
+/// Ledge with `--agent-hook codex`; a stale path needs repair, and no
+/// Ledge entry at all is simply found. Either text may be missing.
+pub fn codex_state(hooks_json: Option<&str>, config_toml: Option<&str>, exes: &[&str]) -> Detect {
+    let mut ours = false;
+    let mut current = false;
+    // Compared the Windows way, with JSON's escaped quotes undone, so
+    // `"C:/…/ledge.exe" --agent-hook codex` matches in either file.
+    let norm = |s: &str| s.replace("\\\"", "\"").replace('\\', "/").to_lowercase();
+    for text in [hooks_json, config_toml].into_iter().flatten() {
+        ours |= text.contains("--agent-hook codex");
+        let text = norm(text);
+        current |= exes.iter().any(|e| {
+            let e = norm(e).trim_matches('"').to_string();
+            text.contains(&format!("{e} --agent-hook codex")) || text.contains(&format!("{e}\" --agent-hook codex"))
+        });
+    }
+    match (ours, current) {
+        (true, true) => Detect::Connected,
+        (true, false) => Detect::NeedsRepair,
+        _ => Detect::Found,
     }
 }
 
@@ -564,6 +590,23 @@ mod tests {
         assert_eq!(antigravity_state(Some(&hooks), &["D:/ledge.exe"]), Detect::NeedsRepair);
         assert_eq!(antigravity_state(Some("{}"), &exes), Detect::Found);
         assert_eq!(antigravity_state(None, &exes), Detect::Found);
+    }
+
+    #[test]
+    fn codex_hooks_are_read_never_written() {
+        let exes = ["C:/Program Files/Ledge/ledge.exe"];
+        assert_eq!(codex_state(None, None, &exes), Detect::Found);
+        assert_eq!(codex_state(Some("{}"), Some("model = \"gpt-5\"\n"), &exes), Detect::Found);
+        // As hooks.json holds it, quotes escaped; and as config.toml does.
+        let json = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\"C:/Program Files/Ledge/ledge.exe\" --agent-hook codex Stop"}]}]}}"#;
+        assert_eq!(codex_state(Some(json), None, &exes), Detect::Connected);
+        let toml = "[[hooks.Stop]]\ncommand = 'C:\\Program Files\\Ledge\\ledge.exe --agent-hook codex Stop'\n";
+        assert_eq!(codex_state(None, Some(toml), &exes), Detect::Connected);
+        // An old Ledge path is repair, not connected.
+        let stale = r#"{"command":"\"D:/old/ledge.exe\" --agent-hook codex Stop"}"#;
+        assert_eq!(codex_state(Some(stale), None, &exes), Detect::NeedsRepair);
+        // Somebody else's Codex hook is none of ours.
+        assert_eq!(codex_state(Some(r#"{"command":"my-hook --agent-hook codex Stop"}"#), None, &exes), Detect::NeedsRepair);
     }
 
     #[test]

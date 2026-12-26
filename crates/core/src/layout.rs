@@ -365,35 +365,49 @@ pub fn strip_rect(x: i32, y: i32, w: i32, h: i32, height: i32, bottom: bool) -> 
 /// Width of the show-desktop click strip, and of the line painted in it.
 pub const DESKTOP_CORNER_W: f32 = 8.0;
 pub const DESKTOP_LINE_W: f32 = 2.0;
-/// Height allowed for the Windows taskbar in trial mode (`--try`), where
-/// the taskbar stays visible along the bottom edge and its window covers
-/// the extreme bottom-right corner, stealing clicks meant for the strip
-/// there. The Windows 11 taskbar is 48 units tall at 100% scaling.
-pub const TASKBAR_H: f32 = 48.0;
+/// How far past the bar's own strip the corner strip reaches inward, on
+/// either edge, trial or installed. A maximised browser's chrome (its
+/// tab strip and window buttons, about 40 units) and the Windows 11
+/// taskbar (48 units) both stand in the corner when no space is
+/// reserved for the bar; the strip must reach past them so part of it
+/// is ours to click even if their window wins the extreme corner.
+pub const CORNER_INWARD: f32 = 48.0;
+/// Height allowed for the Windows taskbar in trial mode (`--try`).
+pub const TASKBAR_H: f32 = CORNER_INWARD;
 
 /// The show-desktop corner: a click strip 8 units wide reaching the very
-/// corner of the screen, on the bar's edge, `reach` units tall. Units are
-/// interface units, so at 200% scaling it is 16 physical pixels wide and the
-/// visible 2-unit line is 4.
-///
-/// In trial mode on the bottom edge the strip is `reach + TASKBAR_H` tall:
-/// it still reaches the very corner, but it also extends upward beyond the
-/// taskbar, so the part above the taskbar is ours to click even while the
-/// taskbar window covers the part below it. Installed mode (taskbar hidden)
-/// and the top edge (the taskbar never sits there) keep the design size.
-pub fn desktop_corner(w: f32, h: f32, reach: f32, bottom: bool, trial: bool) -> Rect {
-    let reach = if trial && bottom { reach + TASKBAR_H } else { reach };
+/// corner of the screen, on the bar's edge, `reach + CORNER_INWARD`
+/// units tall. Units are interface units, so at 200% scaling it is 16
+/// physical pixels wide and the visible 2-unit line is 4. The inward
+/// reach is the same on the top edge as the bottom and in trial mode
+/// as installed: a top bar meets a maximised browser's chrome exactly
+/// as a bottom bar meets the taskbar, and reserving space is a setting
+/// that may be off, so neither edge may rely on the corner being free.
+pub fn desktop_corner(w: f32, h: f32, reach: f32, bottom: bool, _trial: bool) -> Rect {
+    let reach = reach + CORNER_INWARD;
     rect(w - DESKTOP_CORNER_W, if bottom { h - reach } else { 0.0 }, DESKTOP_CORNER_W, reach)
 }
 /// The visible line inside that strip: 2 units wide, near the corner, its
 /// height and centre (`mid`, from the bar's edge) given by the caller. In
 /// trial mode on the bottom edge the line is painted just above the
 /// taskbar instead of behind it, at the same offset from the taskbar's top
-/// as it would have from the screen's edge when installed.
+/// as it would have from the screen's edge when installed. On the top
+/// edge the line stays at the bar's own centre, over the browser chrome
+/// behind the topmost overlay.
 pub fn desktop_line(w: f32, h: f32, line_h: f32, mid: f32, bottom: bool, trial: bool) -> Rect {
     let mid = if trial && bottom { mid + TASKBAR_H } else { mid };
     let y = if bottom { h - mid - line_h / 2.0 } else { mid - line_h / 2.0 };
     rect(w - 3.5, y, DESKTOP_LINE_W, line_h)
+}
+/// The line's own frame, generously: 16 units wide against the right
+/// edge and 14 units past the line at each end. A press here counts as
+/// a press on the corner even where it falls outside the 8-unit strip,
+/// so aiming at the painted line itself cannot miss into the browser's
+/// window buttons beside it.
+pub fn desktop_line_frame(w: f32, h: f32, line_h: f32, mid: f32, bottom: bool, trial: bool) -> Rect {
+    let line = desktop_line(w, h, line_h, mid, bottom, trial);
+    let y = (line.y - 14.0).max(0.0);
+    rect(w - 16.0, y, 16.0, (line.bottom() + 14.0).min(h) - y)
 }
 /// The corner strip as a physical-pixel mask box (`left, top, right,
 /// bottom`) for the input window's region, at `scale` physical pixels per
@@ -409,78 +423,75 @@ mod corner_tests {
     use super::*;
     #[test]
     fn the_reserved_strip_stands_on_the_selected_edge_only() {
-        // A second monitor to the left, so offsets are exercised too.
         let (x, y, w, h, height) = (-1920, 0, 1920, 1080, 87);
         assert_eq!(strip_rect(x, y, w, h, height, true), (x, h - height, x + w, h), "bottom bar, bottom strip");
         assert_eq!(strip_rect(x, y, w, h, height, false), (x, y, x + w, height), "top bar, top strip and nothing at the bottom");
-        // Never taller than the screen, never negative.
         assert_eq!(strip_rect(0, 0, 800, 600, 900, true), (0, 0, 800, 600));
         assert_eq!(strip_rect(0, 0, 800, 600, -5, false), (0, 0, 800, 0));
     }
     #[test]
-    fn the_corner_reaches_the_corner_on_both_edges() {
-        // One screen, then a second smaller one: each corner is its own.
+    fn the_corner_reaches_past_the_chrome_on_both_edges() {
+        // Trial or installed, top or bottom: the strip reaches the very
+        // corner and CORNER_INWARD past the bar's own reach, so part of
+        // it stands clear of a maximised browser's chrome at the top
+        // and of the taskbar at the bottom.
         for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
-            let bottom = desktop_corner(w, h, 56.0, true, false);
-            assert_eq!((bottom.x, bottom.w, bottom.right(), bottom.bottom()), (w - 8.0, 8.0, w, h));
-            let top = desktop_corner(w, h, 56.0, false, false);
-            assert_eq!((top.x, top.y, top.right()), (w - 8.0, 0.0, w));
-            // Half the pill's 46 units, centred where the pill's centre sits.
-            let line = desktop_line(w, h, 23.0, 31.0, true, false);
-            assert_eq!((line.w, line.h, line.right()), (2.0, 23.0, w - 1.5));
-            assert!(bottom.contains(line.cx(), line.cy()), "the line sits inside the click strip");
-            let line = desktop_line(w, h, 23.0, 31.0, false, false);
-            assert_eq!(line.cy(), 31.0, "on the top edge the line centres on the pill too");
-            assert!(top.contains(line.cx(), line.cy()), "the line sits inside the click strip");
+            for trial in [false, true] {
+                let bottom = desktop_corner(w, h, 58.0, true, trial);
+                assert_eq!((bottom.x, bottom.w, bottom.right(), bottom.bottom()), (w - 8.0, 8.0, w, h));
+                assert_eq!(bottom.h, 58.0 + CORNER_INWARD);
+                assert!(bottom.contains(w - 1.0, h - 58.0 - CORNER_INWARD + 1.0), "clear of the taskbar");
+                let top = desktop_corner(w, h, 58.0, false, trial);
+                assert_eq!((top.x, top.y, top.right()), (w - 8.0, 0.0, w));
+                assert_eq!(top.h, 58.0 + CORNER_INWARD);
+                assert!(top.contains(w - 1.0, 58.0 + CORNER_INWARD - 1.0), "clear of the browser chrome");
+                // The line sits inside the strip on either edge; only a
+                // trial bottom bar moves it, above the taskbar.
+                let line = desktop_line(w, h, 23.0, 31.0, false, trial);
+                assert_eq!(line.cy(), 31.0);
+                assert!(top.contains(line.cx(), line.cy()));
+                let line = desktop_line(w, h, 23.0, 31.0, true, trial);
+                assert!(bottom.contains(line.cx(), line.cy()));
+                if trial {
+                    assert!(line.bottom() <= h - TASKBAR_H, "above the taskbar: {line:?}");
+                } else {
+                    assert_eq!(line.cy(), h - 31.0);
+                }
+            }
         }
-        // Scaling is a multiplier on units: 100% is 8/2 px, 200% is 16/4 px.
-        let c = desktop_corner(960.0, 540.0, 56.0, true, false);
+        let c = desktop_corner(960.0, 540.0, 58.0, true, false);
         assert_eq!((c.w * 2.0, desktop_line(960.0, 540.0, 23.0, 31.0, true, false).w * 2.0), (16.0, 4.0));
     }
     #[test]
-    fn trial_mode_reaches_above_the_taskbar() {
-        // The bar strip is 58 units; in trial mode the bottom strip is
-        // that plus the 48-unit taskbar, still reaching the very corner,
-        // and the line stands wholly above the taskbar's top edge.
-        let (w, h, reach) = (1920.0, 1080.0, 58.0);
-        let trial = desktop_corner(w, h, reach, true, true);
-        assert_eq!((trial.x, trial.y, trial.w, trial.h, trial.right(), trial.bottom()), (w - 8.0, h - reach - TASKBAR_H, 8.0, reach + TASKBAR_H, w, h));
-        let line = desktop_line(w, h, 23.0, 31.0, true, true);
-        assert!(line.bottom() <= h - TASKBAR_H, "the line is painted just above the taskbar: {line:?}");
-        assert!(trial.contains(line.cx(), line.cy()) && trial.contains(line.x, line.y), "the line sits inside the trial strip");
-        // A click on the line, and one just above the taskbar, both land
-        // in the strip; installed mode keeps the design size exactly.
-        assert!(trial.contains(w - 2.5, line.cy()) && trial.contains(w - 1.0, h - TASKBAR_H - 1.0));
-        assert_eq!(desktop_corner(w, h, reach, true, false), rect(w - 8.0, h - reach, 8.0, reach));
-        assert_eq!(desktop_line(w, h, 23.0, 31.0, true, false).cy(), h - 31.0);
-        // The taskbar only ever sits at the bottom, so a top-edge bar is
-        // the same in trial mode as installed.
-        assert_eq!(desktop_corner(w, h, reach, false, true), desktop_corner(w, h, reach, false, false));
-        assert_eq!(desktop_line(w, h, 23.0, 31.0, false, true), desktop_line(w, h, 23.0, 31.0, false, false));
+    fn the_line_frame_catches_a_press_on_the_line_itself() {
+        let (w, h) = (1920.0, 1080.0);
+        for (bottom, trial) in [(false, false), (false, true), (true, false), (true, true)] {
+            let line = desktop_line(w, h, 23.0, 31.0, bottom, trial);
+            let frame = desktop_line_frame(w, h, 23.0, 31.0, bottom, trial);
+            assert_eq!((frame.x, frame.right()), (w - 16.0, w));
+            // The whole painted line, and a little past it on every
+            // side a pointer can reach, is inside the frame.
+            assert!(frame.contains(line.x, line.y) && frame.contains(line.right() - 0.1, line.bottom() - 0.1));
+            assert!(frame.contains(w - 12.0, line.cy()), "left of the strip still counts");
+            assert!(frame.y >= 0.0 && frame.bottom() <= h);
+        }
     }
     #[test]
     fn the_corner_mask_in_physical_pixels_at_each_scaling() {
-        // 1920x1080 physical pixels, a 58-unit bar strip. Units shrink as
-        // scaling grows; the mask is always 8 units wide in physical
-        // pixels, reaches the screen's right and bottom edges, and in
-        // trial mode starts one taskbar higher.
+        // 1920x1080 physical pixels, a 58-unit bar strip: the mask is
+        // 8 units wide, reaches the screen's right edge, and starts
+        // CORNER_INWARD past the strip on either edge, trial or not.
         let (pw, ph, reach) = (1920, 1080, 58.0);
-        for (scale, strip_px, installed_top, trial_top) in [(1.0, 8, 1022, 974), (1.5, 12, 993, 921), (2.0, 16, 964, 868)] {
+        for (scale, strip_px, bottom_top, top_bottom) in [(1.0, 8, 974, 106), (1.5, 12, 921, 159), (2.0, 16, 868, 212)] {
             let (w, h) = (pw as f32 / scale, ph as f32 / scale);
-            let installed = desktop_corner_mask(desktop_corner(w, h, reach, true, false), scale, pw);
-            assert_eq!(installed, (pw - strip_px, installed_top, pw, ph), "installed at {scale}");
-            let trial = desktop_corner_mask(desktop_corner(w, h, reach, true, true), scale, pw);
-            assert_eq!(trial, (pw - strip_px, trial_top, pw, ph), "trial at {scale}");
-            // The line inside is 2 units: 2, 3 and 4 physical pixels.
-            assert_eq!(desktop_line(w, h, 23.0, 31.0, true, true).w * scale, 2.0 * scale);
-            // The extreme corner pixel converts back inside the strip:
-            // point() divides physical pixels by the scale.
-            let c = desktop_corner(w, h, reach, true, true);
-            assert!(c.contains((pw - 1) as f32 / scale, (ph - 1) as f32 / scale), "corner pixel at {scale}");
-            assert!(c.contains((pw - 1) as f32 / scale, (trial_top + 1) as f32 / scale), "just above the taskbar at {scale}");
+            for trial in [false, true] {
+                assert_eq!(desktop_corner_mask(desktop_corner(w, h, reach, true, trial), scale, pw), (pw - strip_px, bottom_top, pw, ph), "bottom at {scale} trial={trial}");
+                assert_eq!(desktop_corner_mask(desktop_corner(w, h, reach, false, trial), scale, pw), (pw - strip_px, 0, pw, top_bottom), "top at {scale} trial={trial}");
+            }
+            let c = desktop_corner(w, h, reach, false, false);
+            assert!(c.contains((pw - 1) as f32 / scale, 1.0 / scale), "extreme top corner pixel at {scale}");
+            assert!(c.contains((pw - 1) as f32 / scale, (top_bottom - 1) as f32 / scale), "past the chrome at {scale}");
         }
-        // A width that does not divide by the scale: 1366 px at 150% is
-        // 910.67 units, and the mask still ends at the screen's edge.
         let (w, h) = (1366.0 / 1.5, 768.0 / 1.5);
         let mask = desktop_corner_mask(desktop_corner(w, h, reach, true, true), 1.5, 1366);
         assert_eq!(mask, (1354, 609, 1366, 768));
