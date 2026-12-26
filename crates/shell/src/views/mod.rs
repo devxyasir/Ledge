@@ -6,6 +6,7 @@ pub mod clips;
 pub mod home;
 pub mod menu;
 pub mod quick;
+pub mod seasons;
 pub mod settings;
 pub mod start;
 pub mod switcher;
@@ -44,6 +45,7 @@ pub mod topic {
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
     pub const AGENT: u32 = 1 << 24;
+    pub const SEASON: u32 = 1 << 25;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -60,6 +62,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
+        What::Seasons => tr("Seasons").into(),
         What::Windows(id) => match st.tasks.iter().find(|t| t.id == *id) {
             // One profile's previews are named for that profile too.
             Some(t) => match st.task_profile(t) {
@@ -84,17 +87,21 @@ pub fn topics(w: &What) -> u32 {
     use ledge_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
-        What::Island(I::Status) => NET | SOUND | POWER | WEATHER | PRIVACY | TRAY | ICONS,
-        What::Island(I::Clock) => CLOCK,
-        What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
-        What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
+        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | SEASON,
+        What::Island(I::Status) => NET | SOUND | POWER | WEATHER | PRIVACY | TRAY | ICONS | SEASON,
+        What::Island(I::Clock) => CLOCK | SEASON,
+        What::Island(I::Apps) => APPS | ICONS | SEASON,
+        What::Widget(I::Apps) => APPS | ICONS,
+        What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | SEASON,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
-        What::Island(I::Ai) => LIMITS | CLOCK,
+        What::Island(I::Ai) => LIMITS | CLOCK | SEASON,
         What::Widget(I::Ai) => LIMITS | CLOCK | AGENT,
-        What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
-        What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
-        What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
+        What::Island(I::Github) => GITHUB | SEASON,
+        What::Widget(I::Github) => GITHUB,
+        What::Island(I::ScreenTime) => SCREEN | ICONS | VIEW | SEASON,
+        What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
+        What::Island(I::Wallpaper) => WALL | ICONS | SEASON,
+        What::Widget(I::Wallpaper) => WALL | ICONS,
         What::Widget(_) => VIEW,
         What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Calendar => TIMER | NOTES | AGENDA | CLOCK | EDIT | VIEW,
@@ -106,11 +113,12 @@ pub fn topics(w: &What) -> u32 {
         What::Switcher => VIEW | ICONS | EDIT,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | MEDIA,
         What::Weather => WEATHER,
+        What::Seasons => SEASON | WEATHER | VIEW,
         What::Windows(_) | What::Carried(_) => APPS | ICONS,
         What::Agent => AGENT | EDIT | VIEW,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
-        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | TRAY,
+        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | TRAY | SEASON,
     }
 }
 
@@ -181,6 +189,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Update => update::size(st, sh, ctx),
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
+        What::Seasons => seasons::SIZE,
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => st.cfg.windows.preview_size.card(),
         What::Agent => agent::size(ctx),
@@ -241,6 +250,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Update => update::draw(ui),
         What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
+        What::Seasons => seasons::draw(ui),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Agent => agent::draw(ui),
         What::Menu(m) => menu::draw(ui, m),

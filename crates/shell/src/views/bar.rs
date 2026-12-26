@@ -67,6 +67,14 @@ fn pill_height(st: &State) -> f32 {
 }
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
+    // The season's decoration along the top edge, under the words:
+    // drawn first, in the top few units the island keeps empty, so
+    // no text or button ever stands under it.
+    if st.cfg.seasons.caps && st.season_on.contains(&ctx.monitor) {
+        if let Some(season) = st.season {
+            super::seasons::cap(ui.p, ui.p.area(), season);
+        }
+    }
     let sh = ui.p.shared();
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
@@ -299,6 +307,20 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
                 });
             }
+            // The season button stands at the end of the status
+            // island rather than as an island of its own: the island
+            // order in the settings is the user's arrangement, and a
+            // new island would need migrating into every saved order
+            // (or would silently never appear). Here it is always
+            // findable, and the status island simply grows by it.
+            f.add(34.0, |ui, r| {
+                let q = r.center(30.0, 32.0);
+                let s = ui.spot(q, tr("Seasons"), 11.0, Act::Toggle(What::Seasons));
+                s.alt = Act::Open(What::Menu(Menu::Bar));
+                s.detail = super::seasons::detected_line(st);
+                s.tip = Some(tr("Seasons").into());
+                super::seasons::glyph(ui.p, q.center(21.0, 21.0), st.season, c.text);
+            });
             f.gap(6.0);
             return;
         }
