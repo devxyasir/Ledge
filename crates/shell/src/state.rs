@@ -593,6 +593,12 @@ pub struct State {
     /// Particles on one screen, the pool cap, the estimated bytes
     /// and how many screens: what Settings and the log report.
     pub season_counts: (usize, usize, usize, usize),
+    /// How settled the season's piles and caps are, 0..1, set by
+    /// the app from how long the season has stood.
+    pub season_growth: f32,
+    /// Snow the cursor has cut from island caps, per screen and
+    /// island: the field the cap drawing reads its gaps from.
+    pub cap_snow: Vec<(isize, String, ledge_core::seasons::SnowField)>,
     pub towns: Vec<Town>,
     pub events: Vec<Event>,
     pub own: Vec<OwnEvent>,
@@ -795,6 +801,8 @@ impl State {
             season_reason: ledge_core::seasons::Reason::Manual,
             season_on: vec![],
             season_counts: (0, ledge_core::seasons::POOL_CAP, 0, 0),
+            season_growth: 0.55,
+            cap_snow: vec![],
             towns: vec![],
             events: vec![],
             own: vec![],

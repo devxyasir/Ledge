@@ -72,7 +72,8 @@ pub fn draw(ui: &mut Ui, i: Island) {
     // no text or button ever stands under it.
     if st.cfg.seasons.caps && st.season_on.contains(&ctx.monitor) {
         if let Some(season) = st.season {
-            super::seasons::cap(ui.p, ui.p.area(), season);
+            let field = st.cap_snow.iter().find(|(m, name, _)| *m == ctx.monitor && name == &format!("{i:?}")).map(|(_, _, f)| f);
+            super::seasons::cap(ui.p, ui.p.area(), season, st.season_growth, st.cfg.seasons.quality, field, (ctx.monitor as u32) ^ (i as u32).wrapping_mul(0x9E37));
         }
     }
     let sh = ui.p.shared();
