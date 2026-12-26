@@ -158,6 +158,9 @@ pub struct Overlay {
     /// under a queued appbar removal. Never the showing window.
     strip_win: Option<isize>,
     pub bar: Vec<(Island, Surface)>,
+    /// The season standing on this screen, in its own window under
+    /// (or over) everything else; nothing in Normal.
+    pub seasons: crate::seasons::Seasons,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
@@ -235,6 +238,7 @@ impl Overlay {
             strip: None,
             strip_win: None,
             bar: vec![],
+            seasons: crate::seasons::Seasons::default(),
             carriers: vec![],
             pop: None,
             sheet: None,
