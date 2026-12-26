@@ -3,15 +3,16 @@ use crate::acts::At;
 use crate::app::{App, Tick};
 use crate::overlay::{Cargo, Panel, Side, Slot};
 use crate::state::*;
-use crate::surface::{Place, Poke};
+use crate::surface::{BarHit, Cx, Place, Poke, Surface};
 use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
+use crate::views::widgets::preview_plan;
 use crate::win::{self, Button, Ev};
 use ledge_core::config::Island;
 use ledge_core::edit::{Move, TextBox};
 use ledge_core::i18n::tr;
-use ledge_core::layout::{drop_index, move_item};
+use ledge_core::layout::{drop_index, move_item, nearest_slot};
 use ledge_core::{rect, Rect};
 use ledge_platform::{audio, clipboard, keys, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
@@ -31,18 +32,44 @@ pub enum Grab {
         x: f32,
         y: f32,
         drag: Option<String>,
-        take: Option<u64>,
+        take: Option<Take>,
     },
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
+    /// A preview card being dragged to a new place in its panel.
+    /// `x`/`y` are where it was pressed, `card` where it stood then,
+    /// `from` the place it started in; all in screen units but `from`.
+    Preview {
+        win: isize,
+        place: Place,
+        hwnd: isize,
+        x: f32,
+        y: f32,
+        from: usize,
+        card: Rect,
+    },
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
     /// Pressed on the line in the corner; letting go there shows the desktop.
     Desktop,
+    /// Dragging a scrollbar thumb; `dy` is where down the thumb it was
+    /// grabbed, in page units from its top.
+    ScrollThumb {
+        slot: Slot,
+        dy: f32,
+    },
+    /// Holding a scrollbar arrow down; it steps again while held.
+    ScrollArrow {
+        win: isize,
+        slot: Slot,
+        dir: i8,
+    },
+    /// Pressed on the empty track; the page already turned.
+    ScrollTrack,
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -107,19 +134,25 @@ impl App {
         }
         self.at_the_edge(n);
         let (x, y) = self.screens[n].point(x, y);
+        // Where the pointer is, even while a grab keeps hover from
+        // following it: the preview drop's grace reads this.
+        self.pointer = Some((h, x, y));
         match &self.grab {
             Grab::None => {
                 self.point(n, Some((x, y)));
                 self.point_clip();
             }
-            Grab::Press { slot, place, x: px, y: py, take: Some(id), button: Button::Left, .. } => {
+            Grab::Press { slot, place, x: px, y: py, take: Some(take), button: Button::Left, .. } => {
                 if (x - px).hypot(y - py) > TAKE_DRAG {
-                    let (id, slot, place, scale) = (*id, *slot, *place, self.screens[n].scale);
+                    let (take, slot, place, scale) = (take.clone(), *slot, *place, self.screens[n].scale);
                     self.grab = Grab::None;
                     self.squeeze(n, slot, false);
                     self.feel(n, slot, place, None);
                     self.point(n, None);
-                    self.take_out(id, scale);
+                    match take {
+                        Take::Stash(id) => self.take_out(id, scale),
+                        Take::File(path) => self.take_file_out(path, scale),
+                    }
                 }
             }
             Grab::Press { slot, place, x: px, y: py, drag, button, .. } => {
@@ -146,20 +179,35 @@ impl App {
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
+                        // Only a card itself drags: its close button is
+                        // another spot, and pressing that never starts one.
                         let Some((Act::Window(win), r)) = self.screens[n].spot(Slot::Pop, place).map(|(s, r)| (s.act.clone(), r)) else { return };
-                        let home = self.screens[n].nest(&self.st).unwrap_or_default();
+                        let Some(What::Windows(group)) = self.panel().cloned() else { return };
                         self.feel(n, Slot::Pop, place, None);
-                        self.close(false);
-                        self.point(n, None);
-                        // An earlier press does not count.
-                        util::pressed(VK_ESCAPE);
-                        self.grab = Grab::Window;
-                        self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
-                        self.haul();
+                        // A drag inside the panel is a new place among
+                        // its siblings, down to another row as much as
+                        // sideways; a sideways drag that leaves the
+                        // panel still reorders, the card held at its
+                        // edge. Only a drag up or down out of the
+                        // panel takes the window out, as it always
+                        // has. One window has nowhere to reorder to,
+                        // so it is taken out either way. Crossing the
+                        // threshold neither focuses the window nor
+                        // closes the panel: it only takes the card.
+                        let inside = self.screens[n].surface(Slot::Pop).is_some_and(|pop| {
+                            let pop = pop.rect;
+                            x >= pop.x && x <= pop.right() && y >= pop.y && y <= pop.bottom()
+                        });
+                        if (inside || (x - px).abs() >= (y - py).abs()) && self.start_preview(h, place, group, win, (px, py), r) {
+                            self.drag_preview(n, x, y);
+                        } else {
+                            self.haul_out(n, win, px, py, r);
+                        }
                     }
                     _ => {}
                 }
             }
+            Grab::Preview { .. } => self.drag_preview(n, x, y),
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
                 self.slide(&s, r, thick, x);
@@ -173,7 +221,13 @@ impl App {
                 let i = *i;
                 self.drag_island(n, i, x);
             }
-            Grab::Window | Grab::Desktop => {}
+            Grab::ScrollThumb { slot, dy } => {
+                let (slot, dy) = (*slot, *dy);
+                if let Some(r) = self.screens[n].surface(slot).map(|s| s.rect) {
+                    let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.drag_thumb(cx, &s.what.clone(), y - r.y - dy));
+                }
+            }
+            Grab::Window | Grab::Desktop | Grab::ScrollArrow { .. } | Grab::ScrollTrack => {}
         }
     }
 
@@ -218,6 +272,143 @@ impl App {
         }
     }
 
+    /// Whether a preview card is being held, from the press that may
+    /// become a drag to the drop: while it is, hover leaving the
+    /// panel must not close it.
+    fn preview_held(&self) -> bool {
+        self.st.preview_drag.is_some() || matches!(self.grab, Grab::Preview { .. }) || matches!(&self.grab, Grab::Press { slot: Slot::Pop, .. }) && matches!(self.panel(), Some(What::Windows(_)))
+    }
+    /// The drop's short grace: the panel stays open a little after
+    /// the card is let go, even with the pointer outside it, and
+    /// pointing back at it (or at its app) cancels the leaving.
+    fn preview_grace(&mut self) {
+        if self.soft && matches!(self.panel(), Some(What::Windows(_))) {
+            self.preview_grace_until = Some(Instant::now() + Duration::from_millis(600));
+            self.later(Tick::Unhover, 600);
+            // Where the pointer stands now decides: inside, the
+            // grace is cancelled at once; outside, it runs.
+            if let Some((win, x, y)) = self.pointer {
+                if let Some(n) = self.index(win) {
+                    self.hover = None;
+                    self.point(n, Some((x, y)));
+                }
+            }
+        }
+    }
+    /// Take a preview card by the pointer to move it among its
+    /// siblings. `false` when there is nothing to reorder. The panel
+    /// is pinned open for the whole drag: no hover-out closes it, and
+    /// taking the card neither focuses its window nor closes anything.
+    fn start_preview(&mut self, win: isize, place: Place, group: String, hwnd: isize, at: (f32, f32), card: Rect) -> bool {
+        let plan = preview_plan(&self.st, &group);
+        let order = plan.order;
+        let Some(from) = order.iter().position(|h| *h == hwnd).filter(|_| order.len() > 1) else { return false };
+        self.hide_tip();
+        self.cancel(Tick::Unhover);
+        self.preview_grace_until = None;
+        let slot = plan.layout.slots[from];
+        self.st.preview_drag = Some(PreviewDrag { group: group.clone(), hwnd, order, x: slot.x, y: slot.y });
+        self.grab = Grab::Preview { win, place, hwnd, x: at.0, y: at.1, from, card };
+        true
+    }
+    /// The held card follows the pointer; the others shift to the
+    /// places they would take. Dragging it well out of the panel
+    /// upwards or downwards takes the window out instead, as before;
+    /// sideways, however far, the panel stays pinned open.
+    fn drag_preview(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::Preview { hwnd, x: px, y: py, from, card, .. } = self.grab else { return };
+        // Pinned: nothing scheduled before the drag, or by the
+        // pointer leaving, may close the panel under the held card.
+        self.cancel(Tick::Unhover);
+        let Some(pop) = self.screens[n].surface(Slot::Pop).map(|s| s.rect) else { return };
+        let (lx, ly) = (x - pop.x, y - pop.y);
+        if ly < -40.0 || ly > pop.h + 40.0 {
+            return self.haul_out(n, hwnd, px, py, card);
+        }
+        // The plan as it stands with the order the drag has reached:
+        // slots follow the chosen card size and profile grouping.
+        let plan = preview_plan(&self.st, &self.st.preview_drag.as_ref().map(|d| d.group.clone()).unwrap_or_default());
+        let Some(d) = &mut self.st.preview_drag else { return };
+        if let Some(cur) = d.order.iter().position(|h| *h == hwnd) {
+            // Grouped by profile, a card only trades places inside
+            // its own profile; ungrouped, every slot is allowed.
+            let group = plan.group_of(cur);
+            let allowed: Vec<bool> = (0..plan.layout.slots.len()).map(|n| plan.group_of(n) == group).collect();
+            if let Some(to) = nearest_slot(&plan.layout.slots, &allowed, lx, ly) {
+                move_item(&mut d.order, cur, to);
+            }
+        }
+        // The card itself stays in the panel, however far the pointer goes.
+        let first = plan.layout.slots.first().map_or(13.0, |r| r.x);
+        let last = plan.layout.slots.iter().map(|r| r.x).fold(first, f32::max);
+        let home = plan.layout.slots.get(from).map_or(first, |r| r.x);
+        d.x = (home + (x - px)).clamp(first, last);
+        let top = plan.layout.slots.first().map_or(13.0, |r| r.y);
+        let bottom = plan.layout.slots.iter().map(|r| r.y).fold(top, f32::max);
+        let home_y = plan.layout.slots.get(from).map_or(top, |r| r.y);
+        d.y = (home_y + (y - py)).clamp(top, bottom);
+        self.dirty |= topic::APPS;
+    }
+    /// Let go of a preview card: the order it stands in is remembered
+    /// for this app or group while its windows live, so the position
+    /// sticks, and the panel gets its short grace before hover can
+    /// close it again.
+    fn drop_preview(&mut self) {
+        if let Some(d) = self.st.preview_drag.take() {
+            self.st.preview_order.insert(d.group, d.order);
+        }
+        self.dirty |= topic::APPS;
+        self.preview_grace();
+    }
+    /// Never mind: the card goes back to the order it had, and the
+    /// panel stays for the same grace as after a drop.
+    fn cancel_preview(&mut self) {
+        if let Grab::Preview { win, place, .. } = std::mem::replace(&mut self.grab, Grab::None) {
+            if let Some(n) = self.index(win) {
+                self.feel(n, Slot::Pop, place, None);
+            }
+        }
+        self.st.preview_drag = None;
+        self.dirty |= topic::APPS;
+        self.preview_grace();
+    }
+    /// Take the window out of its preview panel on the pointer, to
+    /// another place on the desktop.
+    fn haul_out(&mut self, n: usize, win: isize, px: f32, py: f32, card: Rect) {
+        let home = self.screens[n].nest(&self.st).unwrap_or_default();
+        self.st.preview_drag = None;
+        self.close(false);
+        self.point(n, None);
+        // An earlier press does not count.
+        util::pressed(VK_ESCAPE);
+        self.grab = Grab::Window;
+        self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - card.x, py - card.y), home, to: None });
+        self.haul();
+    }
+    /// Left or right with a preview card focused moves the card itself
+    /// one place, and the focus goes with it. `false` when the focus is
+    /// not on a card of the open preview panel.
+    fn move_preview_card(&mut self, by: isize) -> bool {
+        let Some(What::Windows(group)) = self.panel().cloned() else { return false };
+        let Some((win, slot, place)) = self.focus.filter(|f| f.1 == Slot::Pop) else { return false };
+        let Some(n) = self.index(win) else { return false };
+        let Some((Act::Window(hwnd), _)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.act.clone(), r)) else { return false };
+        let mut order = self.st.preview_display(&group);
+        let Some(from) = order.iter().position(|h| *h == hwnd) else { return false };
+        let to = (from as isize + by).clamp(0, order.len() as isize - 1) as usize;
+        if to != from {
+            move_item(&mut order, from, to);
+            self.st.preview_order.insert(group, order);
+            self.dirty |= topic::APPS;
+        }
+        // Each card declares itself and, when it is switched on, its
+        // close button, in card order, so the card's own place
+        // follows from its index.
+        let places = 1 + self.st.cfg.windows.close_button as usize;
+        self.show_focus(Some((win, slot, Place::Chrome(to * places))));
+        true
+    }
+
     /// The pointer is at a point of screen `n`, or has left it.
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
         let win = self.screens[n].input;
@@ -226,6 +417,16 @@ impl App {
             s.corner_hot(&self.st, hot && i == n);
         }
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
+        // Light the part of a scrollbar under the pointer; the thumb and
+        // the track are not places, so this cannot wait for hover to change.
+        let slots: Vec<Slot> = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(self.screens[n].bar.iter().map(|b| Slot::Bar(b.0))).collect();
+        for slot in slots {
+            let local = match (hit, at) {
+                (Some((_, s, _)), Some((x, y))) if s == slot => self.screens[n].surface(slot).map(|f| (x - f.rect.x, y - f.rect.y)),
+                _ => None,
+            };
+            let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.bar_hot(cx, local));
+        }
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
@@ -275,13 +476,42 @@ impl App {
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
+        // The hover delay from the Windows & previews page, for an
+        // app's window previews; whoever has just called the bar
+        // waits longer by the same margin as always (1000 ms at the
+        // 450 ms default). Plain tooltips keep their old timing.
+        let delay = self.st.cfg.windows.hover_delay() as u64;
         let rest = if calling { 1000 } else { 450 };
+        let preview_rest = if calling { delay + 550 } else { delay };
         let windows = match &spot {
             Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) => self.st.tasks.iter().find(|t| t.id == *id).filter(|t| !t.windows.is_empty()).map(|t| t.id.clone()),
             _ => None,
         };
+        if self.preview_held() {
+            // A card is held: the panel is pinned, hover says nothing.
+            self.cancel(Tick::Unhover);
+            return;
+        }
         if self.soft {
             let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || matches!(s, Slot::Bar(i) if self.shown.panel.as_ref().is_some_and(|p| crate::overlay::grows_from(&p.what) == Some(i))));
+            // The grace after a drop: pointing at the panel or its
+            // app cancels the leaving; pointing at another app still
+            // switches to it; anywhere else, the panel leaves when
+            // the grace runs out, not on the usual shorter timer.
+            if let Some(until) = self.preview_grace_until {
+                let same_app = matches!((&windows, self.panel()), (Some(a), Some(What::Windows(b))) if a == b);
+                if over_it || same_app {
+                    self.preview_grace_until = None;
+                    self.cancel(Tick::Unhover);
+                    return;
+                }
+                if windows.is_none() {
+                    let left = until.checked_duration_since(Instant::now()).map_or(0, |left| left.as_millis() as u64);
+                    self.later(Tick::Unhover, left);
+                    return;
+                }
+                self.preview_grace_until = None;
+            }
             match (&windows, self.panel()) {
                 (Some(a), Some(What::Windows(b))) if a == b => self.cancel(Tick::Unhover),
                 // From one app to the next without waiting.
@@ -298,7 +528,9 @@ impl App {
         } else if self.shown.panel.is_none() && matches!(spot, Some((Act::Open(What::Shot), _))) {
             // Long enough for a pointer that only passes by.
             self.after(Tick::Tip, 140);
-        } else if windows.is_some() && self.shown.panel.is_none() || windows.is_none() && spot.is_some_and(|s| s.1.is_some()) {
+        } else if windows.is_some() && self.shown.panel.is_none() {
+            self.after(Tick::Tip, preview_rest);
+        } else if windows.is_none() && spot.is_some_and(|s| s.1.is_some()) {
             self.after(Tick::Tip, rest);
         }
     }
@@ -344,17 +576,52 @@ impl App {
             win::capture(None);
             return self.let_go();
         }
+        if matches!(self.grab, Grab::Preview { .. }) {
+            win::capture(None);
+            return self.cancel_preview();
+        }
+        let (px, py) = (x, y);
         let (x, y) = self.screens[n].point(x, y);
         self.point(n, Some((x, y)));
         self.hide_tip();
         self.show_focus(None);
-        // The line in the corner, before anything it might overlap.
-        if button == Button::Left && self.screens[n].corner_at(&self.st, x, y) {
+        // The line in the corner, before anything it might overlap: a menu
+        // or panel open over it does not take this click first.
+        let corner = button == Button::Left && self.screens[n].corner_at(&self.st, x, y);
+        let near = self.screens[n].corner_rect(&self.st);
+        if button == Button::Left && x >= self.screens[n].ctx.w - 80.0 && y >= near.y - 32.0 && y <= near.bottom() + 32.0 {
+            // Near the corner, hit or miss, leave a trace: if a click on
+            // the line leaves no line here at all, it never reached us
+            // (in trial mode the Windows taskbar window took it).
+            let (s, r, mask) = (&self.screens[n], self.screens[n].corner_rect(&self.st), self.screens[n].corner_mask(&self.st));
+            crate::corner_log::trace(format!(
+                "press px=({px},{py}) units=({x:.1},{y:.1}) trial={} corner_at={corner} corner_visible={} corner_rect=({:.1},{:.1},{:.1}x{:.1}) mask_px=({},{},{},{}) scale={:.2} screen_px={}x{}",
+                self.run.trial,
+                s.corner_visible(&self.st),
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                mask.0,
+                mask.1,
+                mask.2,
+                mask.3,
+                s.scale,
+                s.m.w,
+                s.m.h
+            ));
+        }
+        if corner {
             // Fire on press, like the Windows corner: waiting for release
             // loses clicks when the pointer slips off the thin strip.
+            // Hold the mouse first, so the release comes back to us even
+            // though everything is about to minimise under it; without
+            // capture the release could land on the taskbar or desktop
+            // and leave Grab::Desktop stuck, freezing hover.
+            win::capture(Some(h));
+            self.grab = Grab::Desktop;
             self.close_menu();
             self.act(Act::ShowDesktop, At { monitor: self.screens[n].m.id, slot: Slot::Pop, from: rect(x, y, 0.0, 0.0), x, y });
-            self.grab = Grab::Desktop;
             return;
         }
         let hit = self.screens[n].hit(&self.st, x, y);
@@ -364,6 +631,32 @@ impl App {
             return;
         }
         let Some((slot, place)) = hit else { return };
+        // The scrollbar acts on the press itself: an arrow steps and
+        // repeats while held, the track turns a page, the thumb is
+        // grabbed where it stands. What is under it never sees the click.
+        if let Some(bar) = self.screens[n].surface(slot).and_then(|s| s.page.bar_at(x - s.rect.x, y - s.rect.y)) {
+            if button != Button::Left {
+                return;
+            }
+            if self.soft {
+                self.keep_open(h);
+            }
+            win::capture(Some(h));
+            self.grab = match bar {
+                BarHit::Up | BarHit::Down => {
+                    let dir = if bar == BarHit::Up { -1 } else { 1 };
+                    let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.scroll_step(cx, &s.what.clone(), dir));
+                    self.later(Tick::ScrollRepeat, 400);
+                    Grab::ScrollArrow { win: h, slot, dir }
+                }
+                BarHit::Track(dir) => {
+                    let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.scroll_page(cx, &s.what.clone(), dir));
+                    Grab::ScrollTrack
+                }
+                BarHit::Thumb(dy) => Grab::ScrollThumb { slot, dy },
+            };
+            return;
+        }
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
@@ -399,7 +692,7 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take.clone() }
             }
         };
     }
@@ -433,6 +726,7 @@ impl App {
             self.moved(h, x, y);
         }
         let (x, y) = self.screens[n].point(x, y);
+        self.pointer = Some((h, x, y));
         let monitor = self.screens[n].m.id;
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
@@ -465,8 +759,19 @@ impl App {
                         };
                         self.act(act, at);
                     }
+                    // Middle click on a bar app: a new window, unless the
+                    // switch says close the app instead. Closing means
+                    // every window of it, as its menu's "Close all
+                    // windows" does; the program itself is not ended,
+                    // and a pinned app with no window is left alone.
                     Button::Middle => match spot.act {
-                        Act::App(id) => self.act(Act::NewWindow(id), at),
+                        Act::App(id) => {
+                            let act = match ledge_core::config::middle_click(self.st.cfg.bar.middle_click_closes) {
+                                ledge_core::config::MiddleClick::CloseApp => Act::CloseApp(id),
+                                ledge_core::config::MiddleClick::NewWindow => Act::NewWindow(id),
+                            };
+                            self.act(act, at)
+                        }
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
                         _ => {}
                     },
@@ -477,13 +782,15 @@ impl App {
                 self.feel(n, slot, place, None);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
+            Grab::Preview { .. } => self.drop_preview(),
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
-            Grab::Desktop => {}
+            Grab::ScrollArrow { .. } => self.cancel(Tick::ScrollRepeat),
+            Grab::Desktop | Grab::ScrollThumb { .. } | Grab::ScrollTrack => {}
             _ => {}
         }
         // What was pressed may have taken the bar off this screen.
@@ -502,6 +809,7 @@ impl App {
                 }
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
+            Grab::Preview { .. } => self.drop_preview(),
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
                     self.drop_app(n, &id);
@@ -515,8 +823,22 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Text(..) | Grab::Desktop => {}
+            Grab::ScrollArrow { .. } => self.cancel(Tick::ScrollRepeat),
+            Grab::Text(..) | Grab::Desktop | Grab::ScrollThumb { .. } | Grab::ScrollTrack => {}
         }
+    }
+    /// A scrollbar arrow is still held down: step again, and keep going
+    /// until it is let go.
+    pub fn scroll_repeat(&mut self) {
+        let Grab::ScrollArrow { win, slot, dir } = self.grab else { return };
+        let Some(n) = self.index(win) else { return };
+        // Slipping off the arrow pauses it; coming back resumes.
+        let (x, y) = self.screens[n].point(self.last.0 - self.screens[n].m.x, self.last.1 - self.screens[n].m.y);
+        let on = self.screens[n].surface(slot).and_then(|s| s.page.bar_at(x - s.rect.x, y - s.rect.y));
+        if on == Some(if dir < 0 { BarHit::Up } else { BarHit::Down }) {
+            let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.scroll_step(cx, &s.what.clone(), dir));
+        }
+        self.later(Tick::ScrollRepeat, 60);
     }
 
     fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
@@ -536,6 +858,9 @@ impl App {
             Slide::App(exe) => {
                 for x in self.st.sound.sessions.iter_mut().filter(|x| x.exe == *exe) {
                     x.volume = v;
+                    if v > 0.0 {
+                        x.muted = false;
+                    }
                 }
                 let _ = self.to.audio.send(audio::Cmd::Session(exe.clone(), v));
                 self.dirty |= topic::SOUND;
@@ -554,6 +879,9 @@ impl App {
                 }
             }
             Slide::Tint => self.set(|c| c.look.tint = 0.3 + 0.65 * v),
+            Slide::IconSize => self.set(|c| c.bar.icon_size = 16 + (v * 16.0).round() as u32),
+            // In steps of 50 ms, so the row can say a round number.
+            Slide::HoverDelay => self.set(|c| c.windows.hover_delay_ms = (v * 20.0).round() as u32 * 50),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -587,7 +915,14 @@ impl App {
     fn drop_app(&mut self, n: usize, _id: &str) {
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
         self.dirty |= topic::APPS;
-        let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
+        // Pins name apps; a per-profile icon in the arrangement stands
+        // for its app's pin, once, where its first icon stands.
+        let mut pins: Vec<String> = vec![];
+        for app in self.st.order.iter().map(|o| ledge_core::profiles::app_of_group(o)) {
+            if self.st.pins().iter().any(|p| p == app) && !pins.iter().any(|p| p == app) {
+                pins.push(app.to_string());
+            }
+        }
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
         }
@@ -744,6 +1079,10 @@ impl App {
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
         }
+        if k == VK_ESCAPE && matches!(self.grab, Grab::Preview { .. }) {
+            win::capture(None);
+            return self.cancel_preview();
+        }
         let menu = self.shown.menu.is_some();
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
@@ -765,6 +1104,11 @@ impl App {
                 return;
             }
             _ if self.clips_key(k, ctrl) => return,
+            // The long panels page and jump like the scrollbar does.
+            // Home and End still belong to a text field, unless Ctrl
+            // says the panel itself is meant.
+            VK_PRIOR | VK_NEXT if !menu => return self.scroll_front(|cx, s| s.page.scroll_page(cx, &s.what.clone(), if k == VK_PRIOR { -1 } else { 1 })),
+            VK_HOME | VK_END if !menu && (ctrl || self.st.field.is_none()) => return self.scroll_front(|cx, s| s.page.scroll_edge(cx, &s.what.clone(), k == VK_END)),
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_UP | VK_DOWN if menu => return self.step(if k == VK_UP { -1 } else { 1 }),
             VK_UP | VK_DOWN if searching && self.focus.is_none() => {
@@ -803,12 +1147,23 @@ impl App {
             }
         }
         match k {
+            VK_LEFT | VK_RIGHT if self.move_preview_card(if k == VK_LEFT { -1 } else { 1 }) => {}
             VK_LEFT | VK_RIGHT if self.nudge(if k == VK_LEFT { -0.05 } else { 0.05 }) => {}
             VK_LEFT => self.go(-1.0, 0.0),
             VK_RIGHT => self.go(1.0, 0.0),
             VK_UP => self.go(0.0, -1.0),
             VK_DOWN => self.go(0.0, 1.0),
             _ => {}
+        }
+    }
+    /// Scroll the open panel from the keyboard.
+    fn scroll_front(&mut self, f: impl FnOnce(&Cx, &mut Surface) -> windows::core::Result<bool>) {
+        let Some((n, slot)) = self.front() else { return };
+        let _ = self.screens[n].with(&self.st, self.motion, slot, f);
+        // The content moved under a pointer that did not.
+        if let Some((_, x, y)) = self.pointer.filter(|p| p.0 == self.screens[n].input) {
+            self.hover = None;
+            self.point(n, Some((x, y)));
         }
     }
     /// An action started from the keyboard happens on the open panel.
@@ -995,7 +1350,9 @@ impl App {
                 self.focus_tray = true;
             }
             Key::App(n, new) => {
-                if let Some(id) = self.st.tasks.get(n).map(|t| t.id.clone()) {
+                // The number names a button on the bar under the pointer,
+                // which with the per-screen filter is that screen's list.
+                if let Some(id) = self.st.tasks_on(self.here()).get(n).map(|t| t.id.clone()) {
                     self.act(if new { Act::NewWindow(id) } else { Act::App(id) }, self.keyboard());
                 }
             }
@@ -1141,6 +1498,8 @@ impl App {
                 }
                 self.cancel(Tick::Unhover);
             }
+            // A held preview card pins its panel against this too.
+            None if self.preview_held() => self.cancel(Tick::Unhover),
             None => self.after(Tick::Unhover, 350),
         }
     }
@@ -1151,7 +1510,9 @@ impl App {
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
             self.keep(StashKind::Text(t));
         }
-        self.after(Tick::Unhover, 1200);
+        if !self.preview_held() {
+            self.after(Tick::Unhover, 1200);
+        }
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {
