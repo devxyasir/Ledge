@@ -434,15 +434,57 @@ impl List<'_, '_, '_> {
         self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act);
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
-        let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
-        let Some(q) = self.row(title, sub, w) else { return };
-        let r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
-        let v: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
-        let from = self.ui.out.spots.len();
-        self.ui.segments(r, &v);
-        // Whoever cannot see the row hears which one it is.
-        self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
+        // Each name at its full width. Eight providers squeezed beside
+        // the title came out as "De.. Op.. Op..", so a picker that
+        // does not fit there stacks: title on top, chips wrapped over
+        // as many rows as they need, every name whole.
+        let widths: Vec<f32> = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600) + 26.0).collect();
+        let total: f32 = widths.iter().sum::<f32>() + 3.0 * items.len().saturating_sub(1) as f32 + 6.0;
+        let beside = (self.a.w - 2.0 * ROW_PAD) * 0.62;
+        if total <= beside {
+            let Some(q) = self.row(title, sub, total) else { return };
+            let r = rect(q.right() - total, q.cy() - 17.0, total, 34.0);
+            let v: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
+            let from = self.ui.out.spots.len();
+            self.ui.segments(r, &v);
+            // Whoever cannot see the row hears which one it is.
+            self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
+            return;
+        }
+        let avail = self.a.w - 2.0 * ROW_PAD;
+        let rows = ledge_core::layout::chip_rows(&widths, avail, 6.0);
+        let head = if sub.is_empty() { 40.0 } else { 56.0 };
+        let r = self.a.cut_top(head + rows.len() as f32 * 36.0 + 8.0).inset(0.0, 4.0);
+        if self.dry {
+            return;
+        }
+        let c = self.ui.c;
+        self.ui.p.fill(r, ROW_RADIUS, c.card);
+        if self.highlighted(title) || self.highlighted(sub) {
+            self.ui.p.fill(r, ROW_RADIUS, c.accent.alpha(0.14));
+            self.ui.p.stroke(r, ROW_RADIUS, 1.5, c.accent);
+            self.ui.out.ring = Some((r, ROW_RADIUS));
+        }
+        self.ui.text(title, rect(r.x + ROW_PAD, r.y + 9.0, r.w - 2.0 * ROW_PAD, 20.0), 13.5, 400, c.text);
+        if !sub.is_empty() {
+            self.ui.text(sub, rect(r.x + ROW_PAD, r.y + 29.0, r.w - 2.0 * ROW_PAD, 18.0), 12.0, 400, c.faint);
+        }
+        for (n, row) in rows.iter().enumerate() {
+            let mut x = r.x + ROW_PAD;
+            for i in row {
+                let (label, on, f) = &items[*i];
+                let chip = rect(x, r.y + head + n as f32 * 36.0, widths[*i].min(avail), 30.0);
+                self.ui.p.fill(chip, 10.0, if *on { c.raised } else { c.well });
+                if *on {
+                    self.ui.p.stroke(chip, 10.0, 1.5, c.accent);
+                }
+                self.ui.center(label, chip.inset(6.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { c.text } else { c.dim });
+                let s = self.ui.spot(chip, label, 10.0, Act::Set(f.clone()));
+                s.role = Role::Radio(*on);
+                s.detail = title.into();
+                x += widths[*i] + 6.0;
+            }
+        }
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
         self.button_kind(title, sub, label, Kind::Normal, act);
@@ -502,7 +544,9 @@ impl List<'_, '_, '_> {
     /// A card with a row of small action chips under its text: one preview
     /// button per Windows voice, without changing the choice above it.
     fn action_chips(&mut self, title: &str, sub: &str, chips: &[(String, Act)], busy: bool) {
-        let r = self.a.cut_top(92.0).inset(0.0, 3.0);
+        let widths: Vec<f32> = chips.iter().map(|(l, _)| self.ui.p.measure(l, 12.5, 600) + 26.0).collect();
+        let rows = ledge_core::layout::chip_rows(&widths, self.a.w - 2.0 * ROW_PAD, 8.0);
+        let r = self.a.cut_top(52.0 + rows.len() as f32 * 36.0 + 4.0).inset(0.0, 3.0);
         if self.dry {
             return;
         }
@@ -515,20 +559,20 @@ impl List<'_, '_, '_> {
         }
         self.ui.text(title, rect(r.x + ROW_PAD, r.y + 9.0, r.w - 2.0 * ROW_PAD, 20.0), 13.5, 400, c.text);
         self.ui.text(sub, rect(r.x + ROW_PAD, r.y + 29.0, r.w - 2.0 * ROW_PAD, 18.0), 12.0, 400, c.faint);
-        let mut x = r.x + ROW_PAD;
-        for (label, act) in chips {
-            let w = self.ui.p.measure(label, 12.5, 600) + 26.0;
-            if x + w > r.right() - ROW_PAD {
-                break;
+        for (n, row) in rows.iter().enumerate() {
+            let mut x = r.x + ROW_PAD;
+            for i in row {
+                let (label, act) = &chips[*i];
+                let w = widths[*i];
+                let chip = rect(x, r.y + 52.0 + n as f32 * 36.0, w, 28.0);
+                if busy {
+                    self.ui.p.fill(chip, 13.0, c.track.alpha(0.45));
+                    self.ui.center(label, chip.inset(6.0, 0.0), 12.5, 600, c.faint);
+                } else {
+                    self.ui.button(chip, None, label, Kind::Normal, act.clone()).detail = format!("{title}: {label}");
+                }
+                x += w + 8.0;
             }
-            let chip = rect(x, r.y + 52.0, w, 28.0);
-            if busy {
-                self.ui.p.fill(chip, 13.0, c.track.alpha(0.45));
-                self.ui.center(label, chip.inset(6.0, 0.0), 12.5, 600, c.faint);
-            } else {
-                self.ui.button(chip, None, label, Kind::Normal, act.clone()).detail = format!("{title}: {label}");
-            }
-            x += w + 8.0;
         }
     }
     fn note(&mut self, s: &str) {
@@ -1311,10 +1355,24 @@ fn rows(l: &mut List, p: Page) {
             // full name in the settings. One Windows does not have falls
             // back to a voice for the reply's language when speaking.
             {
-                let mut voices: Vec<Pick> = vec![(tr("Auto"), cfg.agent.voice_name.is_empty(), Rc::new(|c: &mut Config| c.agent.voice_name.clear()) as Change)];
+                let mut voices: Vec<Pick> = vec![(
+                    tr("Auto"),
+                    cfg.agent.tts_engine == TtsEngine::Windows && cfg.agent.voice_name.is_empty(),
+                    Rc::new(|c: &mut Config| {
+                        c.agent.voice_name.clear();
+                        c.agent.set_tts_engine(TtsEngine::Windows);
+                    }) as Change,
+                )];
                 for (name, _) in ledge_core::agent::WINDOWS_VOICES {
                     let short = name.strip_prefix("Microsoft ").unwrap_or(name);
-                    voices.push((short, cfg.agent.voice_name == *name, Rc::new(move |c: &mut Config| c.agent.voice_name = name.to_string()) as Change));
+                    voices.push((
+                        short,
+                        cfg.agent.tts_engine == TtsEngine::Windows && cfg.agent.voice_name == *name,
+                        Rc::new(move |c: &mut Config| {
+                            c.agent.voice_name = name.to_string();
+                            c.agent.set_tts_engine(TtsEngine::Windows);
+                        }) as Change,
+                    ));
                 }
                 l.pick(tr("Voice"), tr("The Windows voice by name, when Windows has it. Auto follows the language"), &voices);
             }
@@ -1335,7 +1393,22 @@ fn rows(l: &mut List, p: Page) {
                 if !st.voice_preview.is_empty() && !st.voice_preview_busy {
                     l.note(&st.voice_preview);
                 }
-                if cfg.agent.tts_engine == TtsEngine::Windows {
+                // Engine health, checked against the files the command
+                // names, so a half-finished install says so here
+                // instead of failing inside the program.
+                {
+                    use ledge_core::voice::{health, Health};
+                    let status = match cfg.agent.tts_engine {
+                        TtsEngine::Windows => tr("Voice engine: Windows voice, ready.").to_string(),
+                        _ => match health(&cfg.agent.tts_cmd, |f| std::path::Path::new(f).exists()) {
+                            Health::Ready => tr("Voice engine: local program and its files are in place.").to_string(),
+                            Health::Missing(m) => format!("{} {}", tr("Voice engine: a file is missing, so the Windows voice will speak instead:"), m.join(", ")),
+                            Health::NotLocal => tr("Voice engine: no local command, so the Windows voice speaks.").to_string(),
+                        },
+                    };
+                    l.note(&status);
+                }
+                {
                     let mut chips: Vec<(String, Act)> = vec![(tr("Auto").to_string(), Act::VoicePreview(Some(String::new())))];
                     for (name, _) in ledge_core::agent::WINDOWS_VOICES {
                         chips.push((name.strip_prefix("Microsoft ").unwrap_or(name).to_string(), Act::VoicePreview(Some(name.to_string()))));
