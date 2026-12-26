@@ -87,6 +87,9 @@ pub enum Tick {
     TrayMenu,
     /// A scrollbar arrow is being held down: step again.
     ScrollRepeat,
+    /// The season looks at the date, the weather and the hour again.
+    /// Five minutes apart while a season stands; never in Normal.
+    Seasons,
 }
 
 /// Change stamps for the two agent sources: T3 Code's database and the
@@ -241,6 +244,12 @@ pub struct App {
     /// putting back if the install or the configuring fails.
     pub setup_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub setup_before: Option<ledge_core::agent::AgentCfg>,
+    /// The season standing now and since when (its piles grow from
+    /// there), the last line written to seasons.log, and whether the
+    /// battery saver is on.
+    season_since: Option<(ledge_core::seasons::Season, Instant)>,
+    season_logged: String,
+    saver: bool,
     quit: bool,
 }
 
@@ -328,6 +337,9 @@ impl App {
             sketch: None,
             taking: None,
             reveal: false,
+            season_since: None,
+            season_logged: String::new(),
+            saver: power::battery_saver(),
             apps_at: None,
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
@@ -431,6 +443,7 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        self.sync_seasons(false);
         if self.dirty != 0 {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
@@ -598,6 +611,7 @@ impl App {
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
+            Tick::Seasons => self.sync_seasons(true),
             Tick::Cover => taskbar::cover(),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
@@ -1631,7 +1645,104 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        // Windows have moved: the season's place among them is
+        // asserted again, throttled by this look around.
+        self.sync_seasons(true);
     }
+    /// Bring the season on every screen in line: what Auto found,
+    /// whether it may stand there, and where its window sits. Cheap
+    /// when nothing changed: a comparison per screen, no touching
+    /// the compositor. The weather is read only when the weather
+    /// itself is set up and has a reading; a season never starts
+    /// the network on its own.
+    fn sync_seasons(&mut self, force_z: bool) {
+        use ledge_core::seasons as sz;
+        let cfg = self.st.cfg.seasons;
+        let month = ledge_core::date::Date::of(self.st.now).m;
+        let signal = match (&self.st.cfg.weather.town, &self.st.weather) {
+            (Some(_), Some(w)) => Some(sz::WeatherSignal { temp_c: w.temp, wind_kmh: w.wind, sky: w.sky }),
+            _ => None,
+        };
+        let found = sz::resolved(cfg.mode, month, cfg.hemisphere, signal.as_ref());
+        if self.season_since.map(|(s, _)| s) != found.season {
+            self.season_since = found.season.map(|s| (s, Instant::now()));
+        }
+        let elapsed = self.season_since.map_or(0.0, |(_, at)| at.elapsed().as_secs_f32());
+        let hour = (self.st.now.div_euclid(3600)).rem_euclid(24) as u8;
+        let evening = found.season.is_some_and(|s| sz::fireflies_on(s, hour));
+        let gfx = self.gfx.clone();
+        let mut on = vec![];
+        let mut runs = vec![];
+        for screen in &mut self.screens {
+            let run = sz::decide(&sz::Conditions {
+                fullscreen: self.game || self.covered.contains(&screen.m.id),
+                battery_saver: self.saver,
+                locked: !self.visible,
+                display_off: !self.visible,
+                reduced_motion: self.motion.reduced,
+            });
+            runs.push(run);
+            let span = screen.bar.iter().map(|(_, s)| s.rect).reduce(|a, b| rect(a.x.min(b.x), a.y, a.right().max(b.right()) - a.x.min(b.x), a.h));
+            let frame = crate::seasons::Frame { season: found.season, run, cfg, evening, elapsed, bar_bottom: self.st.cfg.bar.edge == Edge::Bottom, bar_span: span.map(|r| (r.x, r.right())) };
+            let changed = screen.seasons.sync(&gfx, &screen.m, screen.scale, screen.ctx, &frame, force_z);
+            if found.season.is_some() && run != sz::RunState::Paused {
+                on.push(screen.m.id);
+                if cfg.place == sz::Where::AboveAll && (force_z || changed) {
+                    // Above the windows, below the bar and its panels.
+                    screen.raise();
+                }
+            }
+        }
+        let per = match (found.season, cfg.particles, self.screens.first()) {
+            (Some(_), true, Some(s)) => sz::total(sz::counts_for(cfg.intensity, s.m.w, s.m.h)),
+            (Some(_), true, None) => sz::total(sz::counts_for(cfg.intensity, 1920, 1080)),
+            _ => 0,
+        };
+        let screens = self.screens.len();
+        let counts = (per, sz::POOL_CAP, if found.season.is_some() { sz::estimated_memory(per, screens.max(1)) } else { 0 }, screens);
+        if self.st.season != found.season || self.st.season_reason != found.reason || self.st.season_on != on || self.st.season_counts != counts {
+            self.st.season = found.season;
+            self.st.season_reason = found.reason;
+            self.st.season_on = on;
+            self.st.season_counts = counts;
+            self.dirty |= topic::SEASON;
+        }
+        // The rare look-again: date and hour move slowly, and in
+        // still mode the piles grow by it. Normal has no timer.
+        if found.season.is_some() {
+            if !self.waiting(Tick::Seasons) {
+                self.after(Tick::Seasons, 5 * 60_000);
+            }
+        } else {
+            self.cancel(Tick::Seasons);
+        }
+        // One line in seasons.log whenever the standing season, its
+        // shape or its counts change: start, stop, pause, resume.
+        let line = format!(
+            "season={:?} mode={:?} where={:?} intensity={:?} runs={runs:?} particles_per_screen={per} pool_cap={} estimated_bytes={} screens={screens}",
+            found.season, cfg.mode, cfg.place, cfg.intensity, counts.1, counts.2
+        );
+        if line != self.season_logged {
+            let first = self.season_logged.is_empty();
+            self.season_logged = line.clone();
+            if !(first && found.season.is_none()) {
+                use std::io::Write;
+                let path = file("seasons.log");
+                let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true);
+                if big {
+                    opts.write(true).truncate(true);
+                } else {
+                    opts.append(true);
+                }
+                if let Ok(mut f) = opts.open(&path) {
+                    let _ = writeln!(f, "{} {line}", self.st.now);
+                }
+            }
+        }
+    }
+
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
     fn news(&self, full: bool) -> bool {
         let (st, now) = (&self.st, Instant::now());
@@ -1667,6 +1778,7 @@ impl App {
     }
 
     fn power(&mut self) {
+        self.saver = power::battery_saver();
         let b = power::battery();
         if b != self.st.battery {
             self.st.battery = b;
@@ -1718,7 +1830,7 @@ impl App {
         });
         let island = match &what {
             What::Widget(i) => *i,
-            What::Weather | What::Quick(_) => Island::Status,
+            What::Weather | What::Quick(_) | What::Seasons => Island::Status,
             What::Calendar => Island::Clock,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
