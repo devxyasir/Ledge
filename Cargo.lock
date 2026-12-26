@@ -38,7 +38,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "ledge-compose"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ledge-motion",
  "ledge-shapes",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "ledge-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ledge-shapes",
  "serde",
@@ -59,11 +59,11 @@ dependencies = [
 
 [[package]]
 name = "ledge-motion"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "ledge-platform"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ledge-core",
  "windows",
@@ -73,14 +73,14 @@ dependencies = [
 
 [[package]]
 name = "ledge-shapes"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ledge-shell"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ledge-compose",
  "ledge-core",

@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.5.1
+
+### Fixed
+
+- The show-desktop corner works on press, starts COM properly, and falls back to minimising and restoring windows itself if the shell refuses.
+- The agent works with no model and no key for local commands, in English and Roman Urdu: open Chrome, Chrome kholo, desktop dikhao, volume 40, 10 minute timer.
+- Clear recent files button in Settings. OpenCode and Antigravity rows in the coding agents section.
+
 ## 0.5.0
 
 ### New

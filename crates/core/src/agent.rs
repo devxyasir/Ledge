@@ -594,3 +594,64 @@ mod tests {
         assert_eq!(r["model"], "deepseek-chat");
     }
 }
+
+/// Commands the assistant understands by itself, with no model and no key:
+/// English and Roman Urdu. This is why the agent works out of the box.
+pub fn local_command(text: &str) -> Option<ToolCall> {
+    let t = text.trim().trim_end_matches(['.', '!']);
+    let low = t.to_lowercase();
+    let call = |name: &str, arg: String| Some(ToolCall { name: name.into(), arg, argv: vec![] });
+    if ["show desktop", "desktop dikhao", "home screen", "ghar dikhao"].contains(&low.as_str()) {
+        return call("show_desktop", String::new());
+    }
+    if ["list windows", "windows dikhao", "open windows"].contains(&low.as_str()) {
+        return call("list_windows", String::new());
+    }
+    if ["system info", "computer info", "system dikhao"].contains(&low.as_str()) {
+        return call("system_info", String::new());
+    }
+    for prefix in ["open ", "kholo ", "launch "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            return call("open_app", t[prefix.len()..].trim().to_string()).filter(|_| !rest.trim().is_empty());
+        }
+    }
+    if let Some(rest) = low.strip_suffix(" kholo") {
+        return call("open_app", t[..rest.len()].trim().to_string());
+    }
+    for (words, name) in [(["volume", "awaz"], "set_volume"), (["brightness", "roshni"], "set_brightness")] {
+        if words.iter().any(|w| low.contains(w)) {
+            if let Some(n) = low.split(|c: char| !c.is_ascii_digit()).find_map(|p| p.parse::<i64>().ok()) {
+                if (0..=100).contains(&n) {
+                    return call(name, n.to_string());
+                }
+            }
+        }
+    }
+    if low.contains("timer") {
+        if let Some(n) = low.split(|c: char| !c.is_ascii_digit()).find_map(|p| p.parse::<i64>().ok()) {
+            if (1..=600).contains(&n) {
+                return call("timer", n.to_string());
+            }
+        }
+    }
+    for prefix in ["todo ", "note kar lo ", "yaad rakho "] {
+        if low.starts_with(prefix) {
+            return call("todo", t[prefix.len()..].trim().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    #[test]
+    fn local_commands_english_and_roman_urdu() {
+        assert_eq!(local_command("open Chrome").unwrap().name, "open_app");
+        assert_eq!(local_command("Chrome kholo").unwrap().arg, "Chrome");
+        assert_eq!(local_command("desktop dikhao").unwrap().name, "show_desktop");
+        assert_eq!(local_command("volume 40").unwrap().arg, "40");
+        assert_eq!(local_command("10 minute timer").unwrap().name, "timer");
+        assert!(local_command("what is the capital of France").is_none());
+    }
+}
