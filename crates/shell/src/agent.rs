@@ -302,8 +302,10 @@ impl App {
             Field::AgentUrl => self.set(|c| c.agent.base_url = t),
             Field::AgentModel => self.set(|c| c.agent.model = t),
             Field::AgentWake => self.set(|c| c.agent.wake_word = t),
-            Field::AgentStt => self.set(|c| c.agent.stt_cmd = t),
-            Field::AgentTts => self.set(|c| c.agent.tts_cmd = t),
+            // A command edited by hand names its own engine, so the
+            // picker above the field shows what will actually run.
+            Field::AgentStt => self.set(|c| c.agent.edit_stt_cmd(t)),
+            Field::AgentTts => self.set(|c| c.agent.edit_tts_cmd(t)),
             Field::AgentFolders => self.set(|c| c.agent.folders = t),
             Field::AgentKey if !t.is_empty() => {
                 match creds::save_key(&t) {
