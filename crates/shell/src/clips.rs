@@ -32,7 +32,8 @@ pub struct Pasting {
 }
 /// On the pointer, on its way into another program.
 pub struct Taking {
-    id: u64,
+    /// The stash thing it is, when it is one; a recent file is not.
+    id: Option<u64>,
     /// What hangs on the pointer, and how large.
     look: Rc<Bitmap>,
     pub size: (f32, f32),
@@ -421,16 +422,43 @@ impl App {
             }
         });
         let Ok(bgra) = drawn else { return };
+        self.hang_take(Some(id), load, face, (w, h), (pw, ph), bgra);
+    }
+    /// A recent file card dragged out of Start: the same drag the stash
+    /// uses, a copy of the file itself, so the desktop, a folder or
+    /// another program takes it the way Explorer's drag would.
+    pub fn take_file_out(&mut self, path: String, scale: f32) {
+        let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+        let (w, h) = ((self.gfx.shared.measure(&name, 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0);
+        let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        let (st, monitor) = (&self.st, self.st.monitor);
+        let drawn = self.gfx.offscreen(pw, ph, scale, |p| {
+            let a = p.area();
+            let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
+            let c = ui.c;
+            ui.p.fill(a, 13.0, if c.dark { ledge_core::color::rgb(0x26262b) } else { ledge_core::color::rgb(0xf6f6f8) });
+            let mut r = a.inset(7.0, 7.0);
+            ui.picture(&IconRef::File(path.clone()), r.cut_left(30.0).center(28.0, 28.0));
+            r.cut_left(9.0);
+            ui.text(&name, rect(r.x, r.y, r.w, r.h), 13.0, 400, c.text);
+            ui.out = Default::default();
+        });
+        let Ok(bgra) = drawn else { return };
+        self.hang_take(None, Load::Files(vec![path]), None, (w, h), (pw, ph), bgra);
+    }
+    /// What hangs on the pointer is drawn; Windows runs the drag from
+    /// here, on its own thread, until the button is let go.
+    fn hang_take(&mut self, id: Option<u64>, load: Load, face: Option<Rc<Bitmap>>, size: (f32, f32), pixels: (u32, u32), bgra: Vec<u8>) {
         win::capture(None);
         // Back to the program the user came from, which is often where it goes.
         self.close(true);
         // It is on the pointer now, and no longer in the pill.
-        if let Some(s) = self.st.shot.as_mut().filter(|s| s.id == id) {
+        if let Some(s) = self.st.shot.as_mut().filter(|s| Some(s.id) == id) {
             s.away = true;
             self.stop_flight();
             self.dirty |= topic::PILL;
         }
-        self.taking = Some(Taking { id, look: Bitmap::new(pw, ph, bgra), size: (w, h), face, at: self.pointer(), when: Instant::now(), speed: 0.0, lean: 0.0 });
+        self.taking = Some(Taking { id, look: Bitmap::new(pixels.0, pixels.1, bgra), size, face, at: self.pointer(), when: Instant::now(), speed: 0.0, lean: 0.0 });
         self.aside();
         self.hang();
         if self.run.hands_off || !take::start(&self.link, load) {
@@ -474,7 +502,7 @@ impl App {
     pub fn taken(&mut self, yes: bool) {
         let Some(t) = self.taking.take() else { return };
         self.cancel(Tick::Level);
-        let shot = self.st.shot.filter(|s| s.id == t.id);
+        let shot = self.st.shot.filter(|s| Some(s.id) == t.id);
         // A screenshot nobody wanted returns to the pill.
         let back = t.face.filter(|_| shot.is_some() && !yes && !self.motion.flight().is_zero());
         for s in &mut self.screens {
