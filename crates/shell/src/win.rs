@@ -319,6 +319,40 @@ pub fn strip_window(x: i32, y: i32, w: i32, h: i32) -> Result<isize> {
         Ok(id(strip))
     }
 }
+/// The season overlay's window on one screen: it shows things and
+/// lets every click through, never takes the keyboard, and is in
+/// neither Alt+Tab nor "show desktop". Like the showing window it
+/// has no redirection bitmap, so where no season stands the screen
+/// is exactly as it was. `above` puts it in the topmost band (the
+/// bar is raised over it again); without it, it stands at the bottom
+/// of the order, on the desktop and under every window.
+pub fn season_window(x: i32, y: i32, w: i32, h: i32, above: bool) -> Result<isize> {
+    unsafe {
+        let hi = GetModuleHandleW(None)?;
+        let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        if above {
+            ex |= WS_EX_TOPMOST;
+        }
+        let win = CreateWindowExW(ex, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
+        let _ = SetLayeredWindowAttributes(win, COLORREF(0), 255, LWA_ALPHA);
+        let on = BOOL(1);
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(win, windows::Win32::Graphics::Dwm::DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+        Ok(id(win))
+    }
+}
+/// Put the season window where its setting says: topmost (the caller
+/// raises the bar over it next) or at the very bottom, above the
+/// wallpaper and under everything else, desktop icons included.
+pub fn season_order(h: isize, above: bool) {
+    unsafe {
+        if above {
+            let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        } else {
+            let _ = SetWindowPos(hwnd(h), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let _ = SetWindowPos(hwnd(h), Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+}
 /// Put a window at a place, without activating it or changing its order.
 pub fn place(h: isize, x: i32, y: i32, w: i32, hgt: i32) {
     unsafe {

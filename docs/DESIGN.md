@@ -249,6 +249,26 @@ So two things have to stay as they are, because older versions rely on them: the
 GitHub answers “not found” for a repository that is not public. In that case Ledge asks `gh`, GitHub's own command line tool, if it is installed;
 it signs in by itself, and Ledge never sees a token.
 
+## Seasons
+
+A season (spring, summer, autumn, winter, or Auto) stands on each screen in its own third window: transparent, click-through,
+never focused, in no Alt+Tab. Normal destroys that window and holds no timer; there is nothing to pause. What falls is a fixed
+pool of visuals (three depths, capped in `core`) built once and moved only by compositor keyframe animations that repeat: the
+fall, the sway and the turn are the compositor's, so the program still sleeps while snow falls. The corner piles grow on one
+slow scale animation to a cap; the bar islands wear the season along their top edge, drawn in the bar view where the words
+never stand. The button lives at the end of the status island, not as an island of its own, so no saved island order needs
+migrating to find it.
+
+Where it stands is the user's choice: on the desktop (bottom of the z-order, re-asserted on the look-around) or above the
+windows but below the bar, which is raised over it again after every assertion. It pauses per screen for a full-screen app or
+game, the battery saver, a locked screen and a dark display (the window hides; the pool is kept for the way back), and with
+Windows animation effects off only the still decorations stand. Auto reads the weather only when the weather is already set up
+and has a reading - a season never starts the network - and a strong signal (snow, freezing, heat, cool wind, mild spring
+weather) wins over the date; otherwise the date and hemisphere decide. The card and the settings page say which season and
+why. `seasons.log` records each start, stop and change with the particle count, the pool cap and an estimated size; the
+estimate counts Ledge's own visuals, not the compositor's share, and no CPU or GPU figure is claimed from anywhere but a
+Windows machine.
+
 ## Files
 
 In `%LOCALAPPDATA%\Ledge` (or the folder in `LEDGE_HOME`):
@@ -262,6 +282,7 @@ In `%LOCALAPPDATA%\Ledge` (or the folder in `LEDGE_HOME`):
 | `timer.json` | there only during an update: the timer that was running |
 | `update.json` | which version ran last, and which one you have been told about |
 | `claude.json` | the last plan limits Claude Code reported |
+| `seasons.log` | a line whenever the standing season starts, stops or changes shape |
 | `crash.txt` | the last panic, if there was one; it is not sent anywhere |
 
 Every file is written next to the old one and then swapped in, so a power cut leaves either the old or the new version.
@@ -270,7 +291,7 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 - `ledge --try` starts beside the taskbar and takes no keys.
 - `ledge --render <view> out.png [light] [pl] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`,
-  `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
+  `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `seasons`, `settings-seasons`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
 - `ledge --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
   Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`. Pictures and the film are put together from these.
 - `LEDGE_HOME` is the data folder. Two copies with different folders can run at once.
