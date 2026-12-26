@@ -14,6 +14,27 @@ pub struct Profile {
     pub picture_file: Option<String>,
 }
 
+/// How a profile chip fits a header: (pill width, name width inside it).
+/// `measured` is the name's drawn width, `available` the room the header
+/// can give the chip after the close button, the browser tag and a
+/// minimum of title are kept. The pill never exceeds `available`, so it
+/// cannot slide over the app icon or the close button on a narrow card;
+/// a long name ellipsises inside the pill instead. Two spare pixels are
+/// kept around the measured name, because a text layout exactly as wide
+/// as its measure can trim its last letter. A known profile always gets
+/// a pill when there is any room at all, even if only its picture and
+/// the start of the name fit.
+pub fn chip_layout(measured: f32, available: f32) -> (f32, f32) {
+    // Picture (3 + 12), gap (5) and right padding (9).
+    const OVERHEAD: f32 = 29.0;
+    if available <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let desired = (measured.max(0.0) + 2.0).min(112.0) + OVERHEAD;
+    let pill = desired.min(available);
+    (pill, (pill - OVERHEAD).max(0.0))
+}
+
 /// The browsers whose profiles we know how to read, by program name.
 pub fn profile_browser(exe: &str) -> Option<&'static str> {
     match crate::tasks::browser_name(exe) {
@@ -583,6 +604,29 @@ mod tests {
         let mut dirs = ["", "Profile 10", "Profile 2", "Default"];
         dirs.sort_by_key(|d| dir_order(d));
         assert_eq!(dirs, ["Default", "Profile 2", "Profile 10", ""]);
+    }
+
+    #[test]
+    fn a_profile_chip_fits_its_header_and_never_vanishes() {
+        // "Muhammad Yasir" at the chip's size measures about 84 wide.
+        // A medium preview card gives it room: the whole name shows,
+        // with padding, so nothing is trimmed.
+        let (pill, name) = chip_layout(84.0, 133.0);
+        assert_eq!((pill, name), (115.0, 86.0));
+        assert!(name > 84.0, "spare room around the measured name");
+        // A small card (204 wide) leaves about 77 after close, icon and
+        // a minimum of title: the pill takes exactly that, no more, and
+        // the name ellipsises inside it rather than over the icon.
+        let (pill, name) = chip_layout(84.0, 77.0);
+        assert_eq!((pill, name), (77.0, 48.0));
+        // A very long name is capped even with room to spare.
+        assert_eq!(chip_layout(300.0, 400.0), (141.0, 112.0));
+        // Tight but not empty: the chip still shows.
+        let (pill, name) = chip_layout(84.0, 40.0);
+        assert_eq!((pill, name), (40.0, 11.0));
+        // No room at all is the only way there is no chip.
+        assert_eq!(chip_layout(84.0, 0.0), (0.0, 0.0));
+        assert_eq!(chip_layout(84.0, -10.0), (0.0, 0.0));
     }
 
     #[test]

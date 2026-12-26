@@ -13,6 +13,20 @@ pub const ARROW: f32 = 16.0;
 pub const MIN_THUMB: f32 = 28.0;
 /// How far one press of an arrow button scrolls.
 pub const STEP: f32 = 56.0;
+/// Room a scrolled list keeps free on its right, so its cards never run
+/// under the bar: the strip itself, plus clear space beside it. Kept
+/// whether or not the bar shows, so rows do not jump sideways when a
+/// page grows past its viewport.
+pub const CONTENT_GUTTER: f32 = WIDTH + 10.0;
+
+/// How wide scrolled content may be inside a viewport of this width.
+pub fn content_width(viewport: f32) -> f32 {
+    if viewport.is_finite() {
+        (viewport - CONTENT_GUTTER).max(0.0)
+    } else {
+        0.0
+    }
+}
 
 /// What a point of the strip is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +236,18 @@ mod tests {
         assert_eq!(at(-1.0, 200.0), None, "left of the strip");
         assert_eq!(at(WIDTH, 200.0), None, "right of the strip");
         assert_eq!(at(7.0, 400.0), None, "below the visible part");
+    }
+
+    #[test]
+    fn content_keeps_clear_of_the_bar() {
+        // The Settings body: cards end a full gutter before the right
+        // edge, so the strip (WIDTH) plus clear space stands beside
+        // them, never over a button.
+        assert_eq!(CONTENT_GUTTER, WIDTH + 10.0);
+        assert!(near(content_width(612.0), 612.0 - CONTENT_GUTTER));
+        assert!(content_width(612.0) + WIDTH < 612.0, "the bar fits in the gutter with room to spare");
+        assert_eq!(content_width(10.0), 0.0, "never negative");
+        assert_eq!(content_width(f32::NAN), 0.0);
     }
 
     #[test]
