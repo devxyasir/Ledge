@@ -3,17 +3,38 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.7.0
+
+### New
+
+- Everything in 0.6.0, finished against the engineering design: agent hub with per-session events and pill priority, 9Router toggle that starts its server and fetches models, browser profile names with drag-to-reorder previews that stay open, Settings Windows & previews and Agents pages with search synonyms, scrollbar and update buttons, clock as its own island, recents pin/closed apps/agent projects.
+- Language Auto detect with STT, TTS and voice pickers.
+- Show-desktop corner works in try mode above the Windows taskbar, smaller line, test button and click log.
+- Tray pin icons, per-screen apps, floating panels, per-player media controls, per-app volume, icon size, middle-click close, disk busy, Windows accent, HDR brightness.
+- New banner. No black band behind the bar.
+
 ## 0.6.0
 
 ### New
 
 - Coding agents: OpenCode and Antigravity Connect and Disconnect with diff preview, backup and remove-only-ours. Claude Code unchanged.
-- 9Router full flow: detect, version check, consent, model list, config diff, apply and restore. Off by default.
+- 9Router is a toggle in Settings, Agents: on shows install options when it is missing (official link and a copyable command; Ledge never installs it), asks the consent checklist the first time, then starts it on 127.0.0.1 and lists its usable models for the config diff, apply and restore. Off stops only the server Ledge started and puts back the previous config. Off by default. OpenCode shows detected or not, with its version and path, or the official install page.
 - Browser profiles: Chrome, Edge and Brave profile name and picture on preview cards, Alt+Tab and the bar icon badge.
 - Settings search, grouped pages and a live bar preview.
 - Calendar card from the clock: month view, events, timer, stopwatch, world clock, focus and notifications summary. Old clock configs migrate.
-- Recent files grouped Today, Yesterday and Earlier.
+- The clock is its own island, next to the status island: drag it where you like, or switch it off in Settings, Bar (the time then hides). A click opens the calendar card; right-click copies the date or opens date and time settings. Settings, General has the date format and up to 2 extra time zones. On a narrow screen the date hides first, then the weather degrees; the time stays.
+- Recent files grouped Today, Yesterday and Earlier. Right-click a card to pin it: pinned files stand first and survive clearing the list. Drag a card out to the desktop or another program to copy the file there. Recently closed apps and agent projects stand below them in Start, and one switch in Settings, Search clears and stops all of it.
 - Signing: once a minisign public key is embedded, the updater rejects unsigned or wrongly signed releases. Steps in docs/SIGNING.md.
+- Assistant language can be Auto (the new default): it follows how you write and speak, in English, Roman Urdu, Urdu or Hindi. Settings also has pickers for the speech-to-text engine (provider or whisper.cpp tiny, base or small), the text-to-speech engine (Windows voice or Kokoro-82M) and the Windows voice by name; the command fields under them stay editable.
+- The show-desktop corner is smaller, and it stays in the corner, clickable, even when the bar hides itself. Settings, under Bar, has a Test show desktop button.
+- Background icons can be pinned to the bar: Pin icons in quick settings, or Settings, Bar, Tray icons. Pinned icons stand in the status island and a click or right-click goes to the program.
+- Settings, Bar: only open apps on this screen (each bar shows the apps with windows on its screen; pinned apps stay everywhere), and floating panels that stand beside the bar while the islands keep their place.
+- Every music player keeps its own previous, pause and next: in quick settings, and for the other players in the home panel. Quick settings also shows each app's volume slider.
+- Long panels have a visible scrollbar on the right edge: drag the thumb, click the track to turn a page, or hold the small arrows at the ends. PageUp, PageDown, Home and End work there too.
+
+### Fixed
+
+- No black band behind the bar when installed: the overlay is transparent glass islands only, the space for the bar is reserved by its own invisible strip on the chosen edge, and the islands' shadow no longer merges into a dark strip along the edge. In trial mode the bar stands on the chosen edge only.
 
 ## 0.5.1
 

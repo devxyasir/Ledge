@@ -13,7 +13,7 @@ background service and no account to make.
 
 ## What it does
 
-**The bar** is a row of glass islands, one per thing: your apps, the date and weather, memory, processor, disks,
+**The bar** is a row of glass islands, one per thing: your apps, the clock and date, weather and status, memory, processor, disks,
 network, AI plan limits, GitHub activity, screen time and the wallpaper. Islands and apps can be dragged into a
 different order. Icons grow as the pointer nears them, a program that wants your attention turns amber, and the
 whole bar sits in the middle of every screen, at the bottom or the top. It can also hide itself, either always or
@@ -26,10 +26,11 @@ The window in front is ringed and labelled, and minimised windows say so instead
 preview can be dragged to where its window should go, even onto another screen. Alt+Tab uses the same clear names.
 
 **Show desktop corner.** At the far right of the bar's edge, on every screen, sits a thin line like the one on the
-Windows taskbar: about 3 px to see, about 12 px to click, reaching into the very corner. A click shows the
+Windows taskbar: about 2 px to see, about 8 px to click, reaching into the very corner. A click shows the
 desktop through the Windows shell's own call; a second click brings everything back. It brightens under the
-pointer, has a tooltip, can be reached with the keyboard, is named for screen readers, hides together with the
-bar in full-screen apps and auto-hide, and can be switched off in *Settings → Bar*.
+pointer, has a tooltip, can be reached with the keyboard, is named for screen readers, and stays in the corner
+even when the bar hides itself. Only a full-screen app takes it away, and it can be switched off in
+*Settings → Bar*, where a Test show desktop button does the same thing.
 
 **It answers to the touch.** Icons give way when pressed and hop when they open something, until its window is
 there. Buttons light up from the point of the click and islands rise to meet the pointer. There is a calm style
@@ -55,7 +56,10 @@ if you need it later.
 
 **Start and search** open with the Windows key: apps, Steam games, settings, files, sums, a few words with a
 meaning of their own (`timer 10`, `yt lo-fi`, `gh rust`), and the web. Below them, your **recent files** are shown
-as clear cards — name, the folder each one lives in, and its icon — so the file you want is easy to spot. A right
+as clear cards — name, the folder each one lives in, and its icon — grouped Today, Yesterday and Earlier, so the
+file you want is easy to spot. Right-click a card to pin it (pinned files stand first and survive clearing the
+list), or drag it out to the desktop or another program. Recently closed apps and the projects your coding
+agents work in stand below, with an Open folder button; one switch in Settings clears and stops all of it. A right
 click on an app pins it, runs it as administrator, shows where its file is, or uninstalls it.
 
 **Alt+Tab** shows live windows. Type to filter, press a number to jump, Delete to close.
@@ -84,9 +88,10 @@ names and values for screen readers, and no movement when Windows is told to sho
 | <kbd>Win</kbd>+<kbd>B</kbd> | focus the first notification-area icon in quick settings. Use the arrows to choose one and <kbd>Shift</kbd>+<kbd>F10</kbd> or the Menu key to open its menu |
 | <kbd>Win</kbd>+<kbd>V</kbd> | what you copied; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> copies it without pasting, <kbd>Ctrl</kbd>+<kbd>P</kbd> keeps it, <kbd>Ctrl</kbd>+<kbd>Tab</kbd> shows only pictures, texts or files |
 | <kbd>Alt</kbd>+<kbd>Tab</kbd> | windows |
-| middle click on an app | new window |
+| middle click on an app | new window; in Settings → Bar it can close the app instead |
 | drag a window's preview | move the window there, also to another screen; <kbd>Esc</kbd> puts it back |
 | right click | menu; <kbd>Shift</kbd>+right click on a notification-area icon ends its program |
+| <kbd>PageUp</kbd> / <kbd>PageDown</kbd>, <kbd>Home</kbd> / <kbd>End</kbd> | page through a long panel, or jump to its top or bottom (Home/End while writing need <kbd>Ctrl</kbd> too). The scrollbar on its right edge drags, pages on a track click, and steps on its end arrows |
 
 Each of these can be handed back to Windows in the settings.
 

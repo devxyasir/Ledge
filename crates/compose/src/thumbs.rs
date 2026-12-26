@@ -61,6 +61,11 @@ impl Thumbs {
         }
         self.tree.as_ref()
     }
+    /// Whether exactly these windows are already shown, wherever they
+    /// stand: then they can simply be moved, with no waiting.
+    pub fn same_sources(&self, list: &[(isize, Rect)]) -> bool {
+        self.shown.len() == list.len() && list.iter().all(|(source, _)| self.shown.iter().any(|p| p.source == *source))
+    }
     /// Show exactly these windows at these places, in pixels of our window. Each is fitted inside its place.
     pub fn show(&mut self, list: &[(isize, Rect)], radius: f32) {
         if self.shown.len() == list.len() && self.shown.iter().zip(list).all(|(a, b)| a.source == b.0 && a.at == b.1) {
