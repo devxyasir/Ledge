@@ -125,6 +125,9 @@ pub fn uninstall() -> Done {
     std::thread::sleep(Duration::from_millis(1500));
     taskbar::restore();
     let _ = claude_undo();
+    // Connected coding agents must not be left calling a deleted program.
+    let _ = hook_apply(Tool::OpenCode, false);
+    let _ = hook_apply(Tool::Antigravity, false);
     set_autostart(false)?;
     let _ = std::fs::remove_file(shortcut());
     if exe() == to {
@@ -190,14 +193,11 @@ fn write_settings(m: serde_json::Map<String, serde_json::Value>) -> Result<(), S
 fn line_of(m: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
     m.get("statusLine")?.get("command")?.as_str()
 }
-pub fn claude_ready() -> bool {
-    read_settings().is_ok_and(|m| line_of(&m).is_some_and(|c| c.contains(FLAG)))
-}
 /// Called only when the user asks for it.
 pub fn claude_setup() -> Result<(), String> {
     let mut m = read_settings()?;
     let p = claude_settings();
-    if !p.parent().is_some_and(|d| d.is_dir()) {
+    if !p.parent().is_some_and(|d| d.is_dir()) && !on_path(&["claude.exe", "claude.cmd"]) {
         return Err(tr("Claude Code was not found on this computer").into());
     }
     match line_of(&m) {
@@ -278,15 +278,21 @@ pub fn claude_line() {
 }
 
 // Coding-agent hooks: OpenCode and Antigravity tell Ledge what they are doing
-// by running `ledge --agent-hook <tool> <event>`. Connecting is always a
-// two-step the user confirms: preview the change, then apply it. The config
-// file is backed up first and written atomically; disconnect removes only
-// Ledge's own entry. Claude Code above is untouched by all of this.
+// by running `ledge --agent-hook <tool> <event>`, which writes one small
+// event file per session. Connecting is always a two-step the user
+// confirms: preview the change, then apply it. The config file is backed
+// up first and written atomically; disconnect removes only Ledge's own
+// entries, including the old Antigravity PreToolUse registration. Claude
+// Code above is untouched by all of this; its detection reads the status
+// line entry, and `--agent-hook claude` works if hooks are ever registered.
 
-use ledge_core::hooks::{self, Tool};
+use ledge_core::hooks::{self, Detect, Tool};
 
 fn opencode_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("LEDGE_OPENCODE_HOME") {
+        return p.into();
+    }
+    if let Some(p) = std::env::var_os("OPENCODE_CONFIG_DIR").filter(|p| !p.is_empty()) {
         return p.into();
     }
     match std::env::var_os("XDG_CONFIG_HOME") {
@@ -309,9 +315,10 @@ fn hook_config(tool: Tool) -> PathBuf {
 fn opencode_plugin_file() -> PathBuf {
     opencode_dir().join("plugins").join("ledge.js")
 }
-/// Where the status files land: `%LOCALAPPDATA%\Ledge\agents\<tool>.json`.
-fn agent_status_file(tool: Tool) -> PathBuf {
-    util::data_dir().join("agents").join(format!("{}.json", tool.id()))
+/// Where the event files land: `%LOCALAPPDATA%\Ledge\agents\`, one
+/// `<source>-<hash(session)>.json` per session (design 5.3).
+pub fn agents_dir() -> PathBuf {
+    util::data_dir().join("agents")
 }
 fn read_opt(p: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(p) {
@@ -349,25 +356,123 @@ fn hook_after(tool: Tool, connect: bool) -> Result<Option<String>, String> {
     }
 }
 
-pub fn hook_connected(tool: Tool) -> bool {
-    let Ok(Some(text)) = read_opt(&hook_config(tool)) else { return false };
-    match tool {
-        Tool::OpenCode => hooks::opencode_connected(&text) && std::fs::read_to_string(opencode_plugin_file()).is_ok_and(|js| js.contains(hooks::PLUGIN_MARKER)),
-        Tool::Antigravity => hooks::antigravity_connected(&text),
+/// Is a program of one of these names on `PATH`? Existence only: detection
+/// never executes a found program (design 5.1) — a malicious binary on
+/// `PATH` must not run because Settings opened. This is separate from
+/// 9Router detection, which only runs `--version` after the user asks.
+fn on_path(names: &[&str]) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+}
+
+/// The spellings of this copy's path a hook may hold: as written, and the
+/// short form used when the path has spaces.
+fn exe_spellings() -> Vec<String> {
+    let long = exe().to_string_lossy().into_owned();
+    let short = util::short_path(&exe());
+    if short == long {
+        vec![long]
+    } else {
+        vec![long, short]
     }
 }
 
-/// The last thing a connected agent reported, in plain words, if anything.
+/// How one coding agent stands here. Read-only: files, folders and `PATH`
+/// existence only. A connected or stale Ledge entry is itself proof the
+/// tool was here, so `NotFound` only replaces a plain `Found`.
+fn detect(found: bool, state: Detect) -> Detect {
+    if !found && state == Detect::Found {
+        Detect::NotFound
+    } else {
+        state
+    }
+}
+
+pub fn claude_detect() -> Detect {
+    let found = on_path(&["claude.exe", "claude.cmd"]) || claude_settings().parent().is_some_and(|d| d.is_dir());
+    let text = read_opt(&claude_settings()).ok().flatten();
+    let exes = exe_spellings();
+    detect(found, hooks::claude_state(text.as_deref(), &exes.iter().map(String::as_str).collect::<Vec<_>>()))
+}
+pub fn hook_detect(tool: Tool) -> Detect {
+    let exes = exe_spellings();
+    let exes: Vec<&str> = exes.iter().map(String::as_str).collect();
+    match tool {
+        Tool::OpenCode => {
+            let found = on_path(&["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"]) || opencode_dir().is_dir() || opencode_info().is_some();
+            let config = read_opt(&hook_config(tool)).ok().flatten();
+            let plugin = std::fs::read_to_string(opencode_plugin_file()).ok();
+            detect(found, hooks::opencode_state(config.as_deref(), plugin.as_deref(), &exes))
+        }
+        Tool::Antigravity => {
+            let found = on_path(&["agy.exe", "agy.cmd", "agy.bat", "agy"]) || folder("USERPROFILE", r".gemini\antigravity-cli").is_dir() || antigravity_hooks().is_file();
+            let text = read_opt(&hook_config(tool)).ok().flatten();
+            detect(found, hooks::antigravity_state(text.as_deref(), &exes))
+        }
+    }
+}
+
+/// OpenCode, detected read-only: the program on `PATH` or in a usual
+/// install place, else its config folder. The version comes from a
+/// `package.json` that names OpenCode itself (the global npm packages,
+/// or one beside the program) — OpenCode is never executed to ask, so a
+/// found binary cannot run just because Settings opened. `None` is a
+/// plain not-detected, shown with the official install link.
+pub fn opencode_info() -> Option<ledge_core::router::OpenCodeInfo> {
+    let mut programs: Vec<PathBuf> = vec![];
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"] {
+                programs.push(dir.join(name));
+            }
+        }
+    }
+    programs.push(folder("APPDATA", r"npm\opencode.cmd"));
+    programs.push(folder("LOCALAPPDATA", r"Programs\opencode\opencode.exe"));
+    programs.push(folder("USERPROFILE", r".opencode\bin\opencode.exe"));
+    programs.push(folder("USERPROFILE", r"scoop\shims\opencode.exe"));
+    let program = programs.into_iter().find(|p| p.is_file());
+    let path = match &program {
+        Some(p) => p.clone(),
+        None if opencode_dir().is_dir() => opencode_dir(),
+        None => return None,
+    };
+    // Version, from files only. The name check inside `package_version`
+    // keeps a plugin's package.json from posing as OpenCode's own.
+    let mut packages: Vec<PathBuf> =
+        vec![folder("APPDATA", r"npm\node_modules\opencode-ai\package.json"), folder("APPDATA", r"npm\node_modules\@opencode\cli\package.json"), opencode_dir().join("package.json")];
+    if let Some(dir) = program.as_ref().and_then(|p| p.parent()) {
+        packages.push(dir.join("node_modules").join("opencode-ai").join("package.json"));
+        packages.push(dir.join("node_modules").join("@opencode").join("cli").join("package.json"));
+        packages.push(dir.join("package.json"));
+    }
+    let version = packages.iter().find_map(|p| {
+        let text = std::fs::read_to_string(p).ok()?;
+        ledge_core::router::package_version(&text, &["opencode-ai", "@opencode/cli", "opencode"])
+    });
+    Some(ledge_core::router::OpenCodeInfo { path: path.to_string_lossy().into_owned(), version })
+}
+
+/// Look again at all three, for the Settings rows.
+pub fn refresh_detect(st: &mut crate::state::State) {
+    st.claude_detect = claude_detect();
+    st.opencode_detect = hook_detect(Tool::OpenCode);
+    st.opencode_info = opencode_info();
+    st.antigravity_detect = hook_detect(Tool::Antigravity);
+    st.router.opencode_model = router_opencode_model();
+}
+
+/// The last thing a connected agent reported, in plain words, if anything:
+/// its newest session event, ageing a stale `Working` to idle.
 pub fn hook_status(tool: Tool) -> Option<String> {
-    let text = std::fs::read_to_string(agent_status_file(tool)).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let phase = v["phase"].as_str()?;
-    let word = match phase {
-        "working" => tr("working"),
-        "needs-you" => tr("needs you"),
-        "done" => tr("done"),
-        "failed" => tr("failed"),
-        _ => phase,
+    let now = util::now();
+    let latest = ledge_platform::agents::read_events(&agents_dir(), now).into_iter().filter(|a| a.source == tool.id()).max_by_key(|a| a.since)?;
+    let word = match latest.phase_now(now) {
+        ledge_core::agents::Phase::Working => tr("working"),
+        ledge_core::agents::Phase::Approval | ledge_core::agents::Phase::Question => tr("needs you"),
+        ledge_core::agents::Phase::Done => tr("done"),
+        ledge_core::agents::Phase::Failed => tr("failed"),
+        ledge_core::agents::Phase::Idle => tr("idle"),
     };
     Some(word.into())
 }
@@ -406,13 +511,10 @@ fn back_up(p: &Path) -> Result<(), String> {
 pub fn hook_apply(tool: Tool, connect: bool) -> Result<(), String> {
     let p = hook_config(tool);
     if connect {
-        // The tool's own folder must exist: connecting a program that is not
-        // installed would only litter the profile.
-        let home = match tool {
-            Tool::OpenCode => opencode_dir(),
-            Tool::Antigravity => folder("USERPROFILE", ".gemini"),
-        };
-        if std::env::var_os("LEDGE_OPENCODE_HOME").is_none() && std::env::var_os("LEDGE_ANTIGRAVITY_HOOKS").is_none() && !home.is_dir() {
+        // Connecting a program that is not installed would only litter the
+        // profile. Detection is existence only, never running it.
+        let overridden = std::env::var_os("LEDGE_OPENCODE_HOME").is_some() || std::env::var_os("LEDGE_ANTIGRAVITY_HOOKS").is_some();
+        if !overridden && hook_detect(tool) == Detect::NotFound {
             return Err(format!("{} {}", tool.name(), tr("was not found on this computer")));
         }
     }
@@ -438,21 +540,120 @@ pub fn hook_apply(tool: Tool, connect: bool) -> Result<(), String> {
             let _ = std::fs::remove_file(&plugin);
         }
     }
+    // The one-file-per-tool status of earlier installs is gone for good.
+    let _ = std::fs::remove_file(agents_dir().join(format!("{}.json", tool.id())));
+    if !connect {
+        // Its sessions stop reporting here; their event files go too, so
+        // the pill does not keep a ghost.
+        if let Ok(entries) = std::fs::read_dir(agents_dir()) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&format!("{}-", tool.id())) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-/// The hook itself, run by the coding agent: remember the state, answer with
-/// an empty decision, and always succeed. A hook must never block the agent,
-/// so every failure here is silent and the exit code stays 0.
-pub fn agent_hook(tool_id: &str, event: &str) {
-    let Some(tool) = Tool::from_id(tool_id) else { return };
+// 9Router in OpenCode (design 6.2): provider.9router in opencode.json,
+// pointing at 127.0.0.1:20128 with the key left as the {env:NINEROUTER_KEY}
+// placeholder. Same rules as the hooks above: preview first, back the file
+// up, write atomically, refuse a file that is not valid JSON, and restore
+// removes only that provider. Claude Code is never touched here.
+
+/// The model OpenCode currently uses through Ledge's 9Router provider,
+/// read from the file itself; `None` when it is not applied.
+pub fn router_opencode_model() -> Option<String> {
+    let text = read_opt(&hook_config(Tool::OpenCode)).ok().flatten();
+    ledge_core::router::opencode_applied(text.as_deref())
+}
+
+/// Step one: the exact change applying `model` to OpenCode would make.
+/// Nothing is written; an unreadable file is an error, shown as such.
+pub fn router_opencode_preview(model: &str) -> Result<String, String> {
+    let p = hook_config(Tool::OpenCode);
+    let before = read_opt(&p)?;
+    let diff = ledge_core::router::opencode_diff(before.as_deref(), model).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(format!(
+        "{}\n{diff}\n{}\n{}",
+        p.display(),
+        tr("A backup of the file is kept beside it before anything is written."),
+        tr("The key is written only as {env:NINEROUTER_KEY}. The real key stays in your environment; Ledge never stores it.")
+    ))
+}
+
+/// Step two: apply what the preview showed. Returns what provider.9router
+/// was before (secrets already stripped), for Restore.
+pub fn router_opencode_apply(model: &str) -> Result<ledge_core::router::OpenCodePrevious, String> {
+    let p = hook_config(Tool::OpenCode);
+    let before = read_opt(&p)?;
+    let merged = ledge_core::router::opencode_merge(before.as_deref(), model).map_err(|e| format!("{}: {e}. {}", p.display(), tr("Nothing was changed.")))?;
+    back_up(&p)?;
+    write_atomic(&p, merged.text.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(merged.previous)
+}
+
+/// Restore: put the previous provider.9router back, or remove Ledge's when
+/// there was none. Backed up and written atomically, like applying.
+pub fn router_opencode_restore(previous: Option<&ledge_core::router::OpenCodePrevious>) -> Result<(), String> {
+    let p = hook_config(Tool::OpenCode);
+    let before = read_opt(&p)?.ok_or_else(|| format!("{}: {}", p.display(), tr("There is no opencode.json to restore.")))?;
+    let after = ledge_core::router::opencode_remove(&before, previous).map_err(|e| format!("{}: {e}. {}", p.display(), tr("Nothing was changed.")))?;
+    match after {
+        Some(text) => {
+            back_up(&p)?;
+            write_atomic(&p, text.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))
+        }
+        None => Err(tr("OpenCode has no 9Router provider to restore.").into()),
+    }
+}
+
+/// The hook itself, run by the coding agent: write this session's event
+/// file (or remove it when the session ends), answer with an empty
+/// decision, and always succeed. A hook must never block the agent, so
+/// every failure here is silent and the exit code stays 0. Only the folder,
+/// session id and phase are kept — never prompts or tool arguments.
+pub fn agent_hook(source: &str, event: &str) {
+    if !matches!(source, "claude" | "opencode" | "antigravity") {
+        return;
+    }
     let mut input = String::new();
     let _ = std::io::stdin().take(64 * 1024).read_to_string(&mut input);
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
-    let cwd = v["cwd"].as_str().or_else(|| v["workspacePaths"][0].as_str()).unwrap_or("").to_string();
-    let session = v["conversationId"].as_str().or_else(|| v["sessionID"].as_str()).unwrap_or("").to_string();
-    let text = hooks::status_json(tool, event, &cwd, &session, util::now());
-    let _ = write_atomic(&agent_status_file(tool), text.as_bytes());
+    let field = |names: &[&str]| names.iter().find_map(|n| v[*n].as_str()).unwrap_or("").to_string();
+    let cwd = {
+        let c = field(&["cwd", "directory", "workspace_path"]);
+        if c.is_empty() {
+            v["workspacePaths"][0].as_str().unwrap_or("").to_string()
+        } else {
+            c
+        }
+    };
+    let session = field(&["session_id", "sessionId", "sessionID", "conversationId", "conversation_id", "session"]);
+    let status = field(&["status", "notification_type"]);
+    let file = agents_dir().join(ledge_core::agents::event_file_name(source, &session, &cwd));
+    match ledge_core::agents::event_outcome(event, (!status.is_empty()).then_some(status.as_str())) {
+        ledge_core::agents::EventOutcome::Remove => {
+            let _ = std::fs::remove_file(&file);
+        }
+        ledge_core::agents::EventOutcome::Shows(_) => {
+            // The window this session works in; keep the recorded one when
+            // this event cannot find it, so the click target stays stable.
+            let mut window = ledge_platform::agents::parent_window() as i64;
+            if window == 0 {
+                if let Ok(old) = std::fs::read_to_string(&file) {
+                    if let Some(a) = ledge_core::agents::parse_event(&old, util::now()) {
+                        window = a.window;
+                    }
+                }
+            }
+            if let Some(text) = hooks::event_json(source, event, (!status.is_empty()).then_some(status.as_str()), &cwd, &session, util::now(), window) {
+                let _ = write_atomic(&file, text.as_bytes());
+            }
+        }
+        ledge_core::agents::EventOutcome::Ignore => {}
+    }
     // Antigravity reads a decision from stdout; empty means "allow".
     println!("{{}}");
 }

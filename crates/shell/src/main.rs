@@ -3,6 +3,7 @@ mod acts;
 mod agent;
 mod app;
 mod clips;
+mod corner_log;
 mod drop;
 mod guard;
 mod icons;

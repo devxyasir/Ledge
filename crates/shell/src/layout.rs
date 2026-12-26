@@ -20,17 +20,23 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
     // The apps take what the others leave.
-    let n = st.tasks.len();
+    let n = st.tasks_on(ctx.monitor).len();
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
-        let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
-        ctx.apps = fit_apps(n, bar::SLOT, least, room);
+        // Bigger icons take bigger slots, so fewer apps fit before the
+        // widgets give way; smaller ones leave room for more.
+        let slot = st.cfg.bar.slot_px();
+        let (least, room) = (10.0 + slot, ctx.w - MARGIN * 2.0 - others);
+        ctx.apps = fit_apps(n, slot, least, room);
         if ctx.apps >= n.min(4) && room >= least {
             break;
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first.
+        // The clock is never dropped to make room: the time never hides
+        // (its date already went, on a narrow screen). It can still be
+        // switched off in Settings, which takes it out of the order.
         let far = |i: &Item<Island>| order.iter().position(|o| *o == i.kind).unwrap_or(mid).abs_diff(mid);
-        let Some(out) = items.iter().filter(|i| !i.kind.fixed()).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
+        let Some(out) = items.iter().filter(|i| !i.kind.fixed() && i.kind != Island::Clock).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
@@ -87,7 +93,7 @@ mod tests {
     use super::*;
     use ledge_compose::Gfx;
     fn screen(w: f32, h: f32) -> (Ctx, State) {
-        let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false };
+        let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
         (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
     }
     fn shared() -> Shared {
@@ -119,11 +125,30 @@ mod tests {
         for w in [1920.0, 1366.0, 1080.0, 800.0] {
             let mut ctx = screen(w, 900.0).0;
             let v = islands(&st, &sh, &mut ctx, None);
-            for must in [Island::Pill, Island::Status, Island::Apps] {
+            for must in [Island::Pill, Island::Status, Island::Clock, Island::Apps] {
                 assert!(v.iter().any(|i| i.0 == must), "{must:?} on {w}");
             }
             let (first, last) = (v[0].1, v[v.len() - 1].1);
             assert!(first.x >= MARGIN && (first.x - (w - last.right())).abs() <= 1.0, "{first:?} {last:?} on {w}");
+        }
+    }
+    #[test]
+    fn the_bar_stands_on_the_selected_edge_only() {
+        // Trial mode included: whichever edge is chosen, every island
+        // is at that edge and none is drawn at the other one, so there
+        // is never a second Ledge bar opposite the first.
+        let sh = shared();
+        for edge in [Edge::Top, Edge::Bottom] {
+            let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            st.cfg.bar.edge = edge;
+            let v = islands(&st, &sh, &mut ctx, None);
+            assert!(!v.is_empty());
+            for (i, r) in &v {
+                match edge {
+                    Edge::Top => assert!(r.y < STRIP && r.bottom() < 1080.0 - STRIP, "{i:?} {r:?} at the top only"),
+                    Edge::Bottom => assert!(r.bottom() > 1080.0 - STRIP && r.y > STRIP, "{i:?} {r:?} at the bottom only"),
+                }
+            }
         }
     }
     #[test]

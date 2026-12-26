@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// Everything that arrives from other threads.
 pub enum Msg {
     Key(os::keys::Key),
-    Track(Option<os::media::Track>),
+    Track(os::media::Players),
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
@@ -59,8 +59,9 @@ pub enum Msg {
     Fetched(f32),
     /// It is in place, or what went wrong.
     Updated(Result<(), String>),
-    /// The threads of T3 Code, if they could be read.
-    Agents(Option<Vec<Agent>>),
+    /// Every coding agent reporting: T3 Code threads (when wanted) merged
+    /// with the hook event files of Claude Code / OpenCode / Antigravity.
+    Agents(Vec<Agent>),
     /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
     Wallpapers(Vec<String>),
@@ -73,6 +74,9 @@ pub enum Msg {
     Transcript(Result<String, String>),
     /// 9Router detection finished: where it is, or not found.
     RouterFound(Option<os::router::Found>),
+    /// Starting 9Router (or finding it already running) and fetching its
+    /// models finished, or why it could not be started.
+    RouterStarted(Result<os::router::Started, String>),
     /// 9Router's model list, fetched after consent, or why not.
     RouterModels(Result<Vec<String>, String>),
 }
@@ -380,11 +384,16 @@ fn t3_files() -> Option<Vec<PathBuf>> {
     v.sort();
     Some(v)
 }
-pub fn agents(link: &Link) {
+pub fn agents(link: &Link, t3: bool) {
     let link = link.clone();
     thread("agents", move || {
-        let rows = os::agents::root().and_then(|r| os::agents::read(&r));
-        link.send(Msg::Agents(rows.map(|r| ledge_core::agents::agents(&r))));
+        let mut all = os::agents::read_events(&crate::install::agents_dir(), os::util::now());
+        if t3 {
+            if let Some(rows) = os::agents::root().and_then(|r| os::agents::read(&r)) {
+                all.extend(ledge_core::agents::agents(&rows));
+            }
+        }
+        link.send(Msg::Agents(all));
     });
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
@@ -492,6 +501,12 @@ pub fn choose_icon(link: &Link, id: String) {
 /// variable the user named. It is read on this worker thread and goes no further
 /// than the Authorization header.
 fn agent_key(cfg: &ledge_core::agent::AgentCfg) -> Option<String> {
+    if cfg.router_on {
+        // Through 9Router the only key is the router's own, read from the
+        // environment at request time and never stored. The saved provider
+        // key must never be sent to the router.
+        return std::env::var(ledge_core::router::KEY_ENV).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    }
     os::creds::key().or_else(|| {
         let name = cfg.key_env.trim();
         (!name.is_empty()).then(|| std::env::var(name).ok()).flatten()
@@ -506,7 +521,10 @@ pub fn agent_chat(link: &Link, cfg: ledge_core::agent::AgentCfg, history: Vec<(b
                 return Err(p.to_string());
             }
             let key = agent_key(&cfg);
-            if key.is_none() && cfg.provider != ledge_core::agent::Provider::Ollama && !cfg.router_on {
+            if key.is_none() && cfg.router_on {
+                return Err(tr("Set the NINEROUTER_KEY environment variable to your 9Router key, then try again. Ledge reads it only for this request and never stores it.").to_string());
+            }
+            if key.is_none() && cfg.provider != ledge_core::agent::Provider::Ollama {
                 return Err(tr("No API key yet. Add one in Settings, under AI agent.").to_string());
             }
             let body = ledge_core::agent::request(&cfg, &history).to_string();
@@ -531,7 +549,9 @@ pub fn transcribe(link: &Link, cfg: ledge_core::agent::AgentCfg, wav: Vec<u8>) {
     let link = link.clone();
     thread("transcribe", move || {
         let out = (|| {
-            if !cfg.stt_cmd.trim().is_empty() {
+            // A local engine with a command runs here; the provider engine
+            // (and a custom one with nothing typed yet) goes to the endpoint.
+            if cfg.stt_engine != ledge_core::agent::SttEngine::Provider && !cfg.stt_cmd.trim().is_empty() {
                 return local_stt(&cfg, &wav);
             }
             if !cfg.provider.hears() {
@@ -541,7 +561,10 @@ pub fn transcribe(link: &Link, cfg: ledge_core::agent::AgentCfg, wav: Vec<u8>) {
             let boundary = "ledge-voice-boundary";
             let mut body = Vec::new();
             body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n").as_bytes());
-            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{}\r\n", cfg.lang.code()).as_bytes());
+            // Auto names no language: the provider detects it.
+            if let Some(code) = cfg.lang.provider_code() {
+                body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{code}\r\n").as_bytes());
+            }
             body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
             body.extend_from_slice(&wav);
             body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
@@ -584,6 +607,8 @@ fn split_cmd(cmd: &str) -> Vec<String> {
 fn local_stt(cfg: &ledge_core::agent::AgentCfg, wav: &[u8]) -> Result<String, String> {
     let file = std::env::temp_dir().join(format!("ledge-voice-{}.wav", std::process::id()));
     std::fs::write(&file, wav).map_err(|e| e.to_string())?;
+    // {lang} is "auto" when the language setting is Auto: whisper.cpp
+    // detects the spoken language itself with `-l auto`.
     let parts: Vec<String> = split_cmd(&cfg.stt_cmd).iter().map(|a| a.replace("{file}", &file.to_string_lossy()).replace("{lang}", cfg.lang.code())).collect();
     let out = parts.split_first().and_then(|(prog, args)| std::process::Command::new(prog).args(args).output().ok());
     let _ = std::fs::remove_file(&file);
@@ -606,17 +631,19 @@ fn local_stt(cfg: &ledge_core::agent::AgentCfg, wav: &[u8]) -> Result<String, St
     }
 }
 
-/// Speak a reply: local Kokoro/Piper program if set, else the Windows voice.
+/// Speak a reply: local Kokoro/Piper program if that engine is chosen,
+/// else the Windows voice. With Auto the reply's own language decides
+/// which voice and which {lang} the local program gets.
 pub fn speak(cfg: &ledge_core::agent::AgentCfg, text: String) {
     if !cfg.speak_replies || text.trim().is_empty() {
         return;
     }
-    if cfg.tts_cmd.trim().is_empty() {
-        os::tts::speak(text, cfg.lang.code());
+    let lang = cfg.reply_lang(&text).code();
+    if cfg.tts_engine == ledge_core::agent::TtsEngine::Windows || cfg.tts_cmd.trim().is_empty() {
+        os::tts::speak(text, lang, cfg.voice_name.clone());
         return;
     }
     let cmd = cfg.tts_cmd.clone();
-    let lang = cfg.lang.code();
     thread("speak", move || {
         let parts: Vec<String> = split_cmd(&cmd).iter().map(|a| a.replace("{text}", &text).replace("{lang}", lang)).collect();
         if let Some((prog, args)) = parts.split_first() {
@@ -632,8 +659,18 @@ pub fn router_detect(link: &Link) {
     thread("9router", move || link.send(Msg::RouterFound(os::router::detect())));
 }
 
-/// Fetch the model list from 127.0.0.1. Consent happens before this is called.
-pub fn router_models(link: &Link, port: u16) {
+/// Start 9Router on 127.0.0.1:20128 (or notice it already answering),
+/// wait for it, and fetch its models. Consent and the version gate happen
+/// before this is called; the key is read from the environment at fetch
+/// time and never stored.
+pub fn router_start(link: &Link, program: String) {
     let link = link.clone();
-    thread("9router-models", move || link.send(Msg::RouterModels(os::router::models(port))));
+    thread("9router-start", move || link.send(Msg::RouterStarted(os::router::start_and_models(&program))));
+}
+
+/// Fetch the model list from 127.0.0.1:20128, with the key read from the
+/// environment at fetch time. Consent happens before this is called.
+pub fn router_models(link: &Link) {
+    let link = link.clone();
+    thread("9router-models", move || link.send(Msg::RouterModels(os::router::models())));
 }
