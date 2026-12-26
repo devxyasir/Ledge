@@ -988,6 +988,11 @@ fn rows(l: &mut List, p: Page) {
             for item in ledge_core::setup::Item::TOOLS {
                 setup_row(l, item);
             }
+            l.section(tr("Node.js and Python"));
+            l.note(tr("Coding tools and local helpers need these. Ledge installs them with winget when it is here, or as a portable copy in Ledge's own folder. Your system PATH is never changed; Ledge uses them only for programs it starts itself."));
+            for item in ledge_core::setup::Item::RUNTIMES {
+                setup_row(l, item);
+            }
             setup_log_rows(l);
             l.section(tr("Alert me when"));
             l.note(tr("A toast in the pill when a connected tool changes phase. T3 Code follows the Agents choice under Notifications."));
@@ -1442,6 +1447,13 @@ fn rows(l: &mut List, p: Page) {
             l.field(tr("Approved folders"), tr("Separated by ; Empty means Documents, Desktop and Downloads"), Field::AgentFolders, "C:\\Users\\You\\Documents");
             l.toggle(tr("May run commands"), tr("One program with arguments, never a shell string. Shells ask in both modes"), cfg.agent.allow_commands, |c| c.agent.allow_commands ^= true);
             l.note(tr("Deleting, sending, paying and installing are never allowed, in either mode. The agent is part of Ledge itself; there is no separate program."));
+            l.section(tr("Assistant presence"));
+            l.toggle(
+                tr("Proactive suggestions"),
+                tr("Quick actions in the assistant panel from the window in front, like summarising or explaining it. Off by default. A suggestion only sends a normal message; every tool still follows the permissions above"),
+                cfg.agent.proactive,
+                |c| c.agent.proactive ^= true,
+            );
             l.section(tr("Screen agent"));
             l.toggle(
                 tr("Screen agent"),
@@ -1722,6 +1734,8 @@ fn setup_row(l: &mut List, item: ledge_core::setup::Item) {
         ledge_core::setup::Item::OpenCode => tr("OpenCode 1 coding agent, the line Ledge connects to"),
         ledge_core::setup::Item::Codex => tr("OpenAI coding agent. Sign-in stays yours"),
         ledge_core::setup::Item::Claude => tr("Anthropic coding agent. Sign-in and connecting stay yours"),
+        ledge_core::setup::Item::Node => tr("Runs npm coding tools and local helpers"),
+        ledge_core::setup::Item::Python => tr("Runs local helpers and scripts for the agent"),
     };
     let another_running = st.setup_running.is_some_and(|r| r != item);
     match phase {
@@ -1785,6 +1799,22 @@ fn setup_row(l: &mut List, item: ledge_core::setup::Item) {
 /// the install then exceeds.
 fn setup_consent_text(item: ledge_core::setup::Item) -> String {
     use ledge_core::setup::human_bytes;
+    if item.is_runtime() {
+        let d = item.downloads()[0];
+        return format!(
+            "{} {} {}: {}. {} {} {} ({} {}). {}",
+            tr("Install"),
+            tr(item.name()),
+            tr("by running exactly this command when winget is here"),
+            item.command().unwrap_or_default(),
+            tr("When winget is missing or fails, Ledge downloads the portable copy"),
+            d.label,
+            tr("from"),
+            d.url.split("//").nth(1).unwrap_or(d.url).split('/').next().unwrap_or(""),
+            human_bytes(d.approx),
+            tr("It lands in Ledge's own tools folder, the version is checked after, and your system PATH is never changed. A cancel or a failure removes the partial download.")
+        );
+    }
     if let Some(command) = item.command() {
         let mut text = format!(
             "{} {} {}: {command}. {}",
