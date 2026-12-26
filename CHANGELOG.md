@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.10.0
+
+### New
+
+- Seasons: Normal, Spring, Summer, Autumn, Winter and Auto by weather and date with hemisphere. Falling snow, petals, sun glow and fireflies, autumn leaves, corner piles, bar island caps and soft tints. Click-through overlay per monitor, compositor animation, pauses on fullscreen, battery saver, lock and display off.
+
 ## 0.9.0
 
 ### New

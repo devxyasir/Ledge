@@ -250,6 +250,41 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
         }
     }
+    /// A filled ellipse: mounds, petals, wings.
+    pub fn ellipse(&self, x: f32, y: f32, rx: f32, ry: f32, col: Color) {
+        if col.a <= 0.0 || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: rx, radiusY: ry }, &b) }
+        }
+    }
+    /// A straight line with round ends: stems, rays, a snowflake.
+    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, col: Color) {
+        if col.a <= 0.0 || width <= 0.0 {
+            return;
+        }
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.DrawLine(v2(x1, y1), v2(x2, y2), &b, width, &self.gfx.shared.round) }
+        }
+    }
+    /// A filled shape through these points, closed: a leaf, a carrot,
+    /// a shell. Points are in the painter's own units.
+    pub fn polygon(&self, points: &[(f32, f32)], col: Color) {
+        if col.a <= 0.0 || points.len() < 3 {
+            return;
+        }
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(v2(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for p in &points[1..] {
+                s.AddLine(v2(p.0, p.1));
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
         unsafe {
             let g = self.gfx.factory.CreatePathGeometry().ok()?;

@@ -307,3 +307,174 @@ impl Lens {
         self.props.StartAnimation(h!("k"), &a)
     }
 }
+
+/// A deterministic fraction from a small seed, so a pool of particles
+/// is spread out the same way every time it is made: no random state,
+/// no two runs differing, and nothing to store.
+pub fn spread(seed: u32) -> f32 {
+    let mut x = seed.wrapping_mul(0x9E37_79B1).rotate_left(13);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    (x >> 8) as f32 / (1u32 << 24) as f32
+}
+
+fn linear(c: &Compositor) -> Result<CubicBezierEasingFunction> {
+    // The composition API's own linear easing is a different type;
+    // a bezier on the diagonal is the same line.
+    c.CreateCubicBezierEasingFunction(v2(0.0, 0.0), v2(1.0, 1.0))
+}
+
+/// One particle falling for ever, moved only by the compositor: down
+/// from `top` to `bottom` in `secs`, starting `phase` (0-1) of the
+/// way down so a pool made at once does not fall in a sheet, swaying
+/// sideways around `x`, turning if `spin` says so, and fading at both
+/// ends of the fall so the jump back to the top is never seen. All
+/// sizes are physical pixels. Nothing here runs again after the call.
+#[allow(clippy::too_many_arguments)]
+pub fn falling(v: &Visual, x: f32, top: f32, bottom: f32, secs: f32, phase: f32, sway: f32, sway_secs: f32, spin: f32, opacity: f32) -> Result<()> {
+    let c = v.Compositor()?;
+    let ease = linear(&c)?;
+    let phase = phase.clamp(0.0, 0.999);
+    // Where it is in its fall at cycle time t, and how plainly.
+    let fade = 0.035f32;
+    let at = |p: f32| (top + p * (bottom - top), opacity * (p / fade).min((1.0 - p) / fade).clamp(0.0, 1.0));
+    let mut keys: Vec<(f32, f32, f32)> = vec![];
+    let (y, o) = at(phase);
+    keys.push((0.0, y, o));
+    for p in [fade, 1.0 - fade, 1.0] {
+        let t = (p - phase).rem_euclid(1.0);
+        if t > 0.0005 && t < 0.9995 {
+            let (y, o) = at(p.min(1.0));
+            keys.push((t, y, o));
+        }
+    }
+    // The teleport home, hidden by the fade: at the bottom, then at
+    // the top a hair later, invisible at both.
+    let home = (1.0 - phase).rem_euclid(1.0);
+    if home > 0.0005 && home < 0.998 {
+        keys.push((home, bottom, 0.0));
+        keys.push((home + 0.001, top, 0.0));
+        let (y, o) = at(fade);
+        let t = (fade - phase).rem_euclid(1.0);
+        if t > home {
+            keys.push((t, y, o));
+        }
+    }
+    keys.push((1.0, y, o));
+    keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    keys.dedup_by(|a, b| (a.0 - b.0).abs() < 0.0004);
+    let dur = Duration::from_secs_f32(secs.max(0.5));
+    for (name, pick) in [(h!("Offset.Y"), 1usize), (h!("Opacity"), 2usize)] {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        for k in &keys {
+            let value = if pick == 1 { k.1 } else { k.2 };
+            a.InsertKeyFrameWithEasingFunction(k.0, value, &ease)?;
+        }
+        a.SetDuration(span(dur))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        v.StartAnimation(name, &a)?;
+    }
+    if sway > 0.5 {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        for (t, d) in [(0.0, 0.0), (0.25, sway), (0.5, 0.0), (0.75, -sway), (1.0, 0.0)] {
+            a.InsertKeyFrameWithEasingFunction(t, x + d, &ease)?;
+        }
+        a.SetDuration(span(Duration::from_secs_f32(sway_secs.max(0.5))))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        a.SetDelayTime(span(Duration::from_secs_f32(phase * sway_secs)))?;
+        a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+        v.StartAnimation(h!("Offset.X"), &a)?;
+    } else {
+        v.SetOffset(v3(x, top))?;
+        // Offset.Y is animated above; Offset.X stands still.
+        put(v, h!("Offset.X"), x)?;
+    }
+    if spin > 1.0 {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        for (t, d) in [(0.0, -spin), (0.5, spin), (1.0, -spin)] {
+            a.InsertKeyFrameWithEasingFunction(t, d, &ease)?;
+        }
+        let secs = sway_secs * 1.7;
+        a.SetDuration(span(Duration::from_secs_f32(secs.max(0.5))))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        a.SetDelayTime(span(Duration::from_secs_f32(phase * secs)))?;
+        a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+        v.StartAnimation(h!("RotationAngleInDegrees"), &a)?;
+    }
+    Ok(())
+}
+
+/// Turn for ever, slowly: summer's light rays.
+pub fn turning(v: &Visual, secs: f32) -> Result<()> {
+    let c = v.Compositor()?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    a.InsertKeyFrameWithEasingFunction(0.0, 0.0, &linear(&c)?)?;
+    a.InsertKeyFrameWithEasingFunction(1.0, 360.0, &linear(&c)?)?;
+    a.SetDuration(span(Duration::from_secs_f32(secs.max(1.0))))?;
+    a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    v.StartAnimation(h!("RotationAngleInDegrees"), &a)
+}
+
+/// Breathe in and out for ever: a firefly, a glow.
+pub fn pulsing(v: &Visual, secs: f32, low: f32, high: f32, phase: f32) -> Result<()> {
+    let c = v.Compositor()?;
+    let ease = c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.6, 1.0))?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    for (t, o) in [(0.0, low), (0.5, high), (1.0, low)] {
+        a.InsertKeyFrameWithEasingFunction(t, o, &ease)?;
+    }
+    a.SetDuration(span(Duration::from_secs_f32(secs.max(0.3))))?;
+    a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    a.SetDelayTime(span(Duration::from_secs_f32(phase.clamp(0.0, 1.0) * secs)))?;
+    a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+    v.StartAnimation(h!("Opacity"), &a)
+}
+
+/// A little weather of its own inside a rectangle: the season card's
+/// previews. A fixed pool of soft shapes in the given colours,
+/// falling and swaying in the compositor, clipped to the rectangle.
+/// `r` is physical pixels; `size` and `sway` are units of the
+/// interface, `speed` units per second.
+pub struct Fall {
+    pub visual: ContainerVisual,
+    _sprites: Vec<Layer>,
+}
+impl Fall {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, colors: &[Color], count: usize, speed: f32, size: (f32, f32), sway: f32, spin: f32) -> Result<Fall> {
+        let c = &gfx.compositor;
+        let visual = c.CreateContainerVisual()?;
+        visual.SetOffset(v3(r.x, r.y))?;
+        visual.SetSize(v2(r.w, r.h))?;
+        visual.SetClip(&c.CreateInsetClip()?)?;
+        // One soft shape per colour, shared by every particle of it.
+        let mut sprites = vec![];
+        for col in colors {
+            let l = gfx.layer()?;
+            let col = *col;
+            l.paint(24.0, 24.0, scale, |p| {
+                p.ellipse(12.0, 12.0, 9.0, 7.0, col.alpha(0.55));
+                p.ellipse(12.0, 12.0, 6.0, 4.6, col);
+            })?;
+            l.stretch()?;
+            sprites.push(l);
+        }
+        if sprites.is_empty() {
+            return Ok(Fall { visual, _sprites: sprites });
+        }
+        for i in 0..count {
+            let seed = i as u32 * 7 + 11;
+            let (fx, fp, fs, fv) = (spread(seed), spread(seed + 1), spread(seed + 2), spread(seed + 3));
+            let d = (size.0 + (size.1 - size.0) * fs) * scale;
+            let v = c.CreateSpriteVisual()?;
+            v.SetSize(v2(d, d))?;
+            v.SetCenterPoint(v3(d / 2.0, d / 2.0))?;
+            v.SetBrush(sprites[i % sprites.len()].brush())?;
+            visual.Children()?.InsertAtTop(&v)?;
+            let fall = (r.h + 30.0 * scale) / (speed * scale * (0.7 + 0.6 * fv)).max(1.0);
+            falling(&v.cast()?, fx * r.w, -16.0 * scale, r.h + 8.0 * scale, fall, fp, sway * scale, 2.6 + 2.2 * fs, spin, 0.55 + 0.45 * fv)?;
+        }
+        Ok(Fall { visual, _sprites: sprites })
+    }
+}
