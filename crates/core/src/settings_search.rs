@@ -112,19 +112,22 @@ pub const CATALOGUE: &[Entry] = &[
     e("Win+V", "keys", "win v clipboard paste copied history"),
     e("All shortcuts", "keys", "keyboard hotkeys win alt tab"),
     // Agents
-    e("Coding agents", "agents", "claude code opencode antigravity hooks connect disconnect detected tools"),
+    e("Coding agents", "agents", "claude code codex opencode antigravity hooks connect disconnect detected tools stats usage tokens"),
     e("Needs approval", "agents", "alert toast approval permission agent notify"),
     e("Has a question", "agents", "alert toast question agent notify"),
     e("Stops with an error", "agents", "alert toast failed error agent notify"),
     e("Finished", "agents", "alert toast done finished agent notify"),
-    e("Claude Code", "agents", "claude code coding agent connect limits"),
-    e("OpenCode", "agents", "opencode coding agent connect detected install"),
+    e("Claude Code", "agents", "claude code coding agent connect limits install npm"),
+    e("OpenCode", "agents", "opencode coding agent connect detected install npm"),
+    e("Install coding tools", "agents", "install npm opencode codex claude 9router setup download"),
+    e("Codex", "agents", "codex openai coding agent install npm detected hooks read only limits"),
     e("Antigravity", "agents", "antigravity coding agent connect"),
-    e("9Router", "agents", "9router router routing opencode models local agent assistant"),
+    e("9Router", "agents", "9router router routing opencode models local agent assistant install npm"),
     // AI agent
     e("Assistant", "ai", "agent chat ai llm assistant"),
     e("Open the assistant", "ai", "agent chat open"),
-    e("Model provider", "ai", "deepseek openai openrouter ollama model"),
+    e("Model provider", "ai", "deepseek openai openrouter ollama model claude code codex opencode connected agent brain cli"),
+    e("Ask it as the assistant", "ai", "consent connected agent claude code codex opencode brain headless cli assistant"),
     e("Endpoint", "ai", "api url address provider"),
     e("Model", "ai", "model name deepseek"),
     e("API key", "ai", "key token secret"),
@@ -139,9 +142,12 @@ pub const CATALOGUE: &[Entry] = &[
     e("Speak replies aloud", "ai", "voice tts speak aloud audio"),
     e("Speech-to-text engine", "ai", "whisper tiny base small provider custom stt voice model"),
     e("Local speech-to-text", "ai", "whisper stt local voice urdu hindi english transcribe"),
+    e("Test speech-to-text", "ai", "test stt record sample check hear microphone transcribe"),
     e("Text-to-speech engine", "ai", "kokoro windows custom tts voice model"),
-    e("Local text-to-speech", "ai", "kokoro tts local voice hindi english speak"),
+    e("Local text-to-speech", "ai", "kokoro tts local voice english speak sherpa"),
     e("Voice", "ai", "windows voice zira david kalpana hemant asma tts speak"),
+    e("Preview voice", "ai", "preview hear sample speak voice tts kokoro windows test"),
+    e("Preview a Windows voice", "ai", "preview hear sample zira david kalpana hemant asma windows voice"),
     e("Permissions", "ai", "permissions approval allow access agent"),
     e("Mode", "ai", "ask full permissions approval"),
     e("May open apps", "ai", "permissions tools open"),
@@ -151,6 +157,10 @@ pub const CATALOGUE: &[Entry] = &[
     e("May use files", "ai", "permissions files read write"),
     e("Approved folders", "ai", "files folders documents"),
     e("May run commands", "ai", "permissions commands shell"),
+    e("Screen agent", "ai", "screen screenshot vision see look plan steps orchestration desktop"),
+    e("Narrate aloud", "ai", "screen narrate speak aloud steps voice"),
+    e("Step limit", "ai", "screen steps limit maximum stop"),
+    e("Audit log", "ai", "screen audit log history record steps"),
     e("AI limits", "ai", "limits usage accounts"),
     e("Tell me about my limits", "ai", "limits warn notifications"),
     e("How much to show", "ai", "limits rings numbers detail"),
@@ -162,6 +172,12 @@ pub const CATALOGUE: &[Entry] = &[
     e("Codex", "ai", "limits accounts codex"),
     e("whisper.cpp", "ai", "whisper stt speech local model transcribe"),
     e("Kokoro-82M", "ai", "kokoro tts speech voice local model speak"),
+    e("Install local voice", "ai", "install download whisper kokoro model local voice setup"),
+    e("Whisper tiny model", "ai", "install download whisper tiny ggml stt model"),
+    e("Whisper base model", "ai", "install download whisper base ggml stt model"),
+    e("Whisper small model", "ai", "install download whisper small ggml stt model"),
+    e("Kokoro-82M voice", "ai", "install download kokoro sherpa tts voice model"),
+    e("Install log", "ai", "install log download error setup"),
     // Weather and accounts
     e("Town", "feeds", "weather town city"),
     e("Units", "feeds", "weather celsius fahrenheit"),
@@ -575,6 +591,21 @@ pub fn search(query: &str) -> Vec<&'static Entry> {
     hits.into_iter().map(|(_, e)| e).collect()
 }
 
+/// The same hits, grouped under their page so a filtered list reads as
+/// sections instead of one long run. Rank order is kept: a page stands
+/// where its best hit stood, and its hits keep their order inside it.
+/// At most `limit` hits are grouped; the caller says how many there were.
+pub fn grouped(query: &str, limit: usize) -> Vec<(&'static str, Vec<&'static Entry>)> {
+    let mut groups: Vec<(&'static str, Vec<&'static Entry>)> = vec![];
+    for hit in search(query).into_iter().take(limit) {
+        match groups.iter_mut().find(|(page, _)| *page == hit.page) {
+            Some((_, entries)) => entries.push(hit),
+            None => groups.push((hit.page, vec![hit])),
+        }
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +623,26 @@ mod tests {
         for (i, a) in CATALOGUE.iter().enumerate() {
             assert!(!CATALOGUE[i + 1..].iter().any(|b| b.label == a.label && b.page == a.page), "duplicate {} on {}", a.label, a.page);
         }
+    }
+
+    #[test]
+    fn filtered_hits_group_under_their_page() {
+        let groups = grouped("voice", 12);
+        assert!(!groups.is_empty());
+        // Every hit sits under its own page, once.
+        let mut seen = vec![];
+        for (page, entries) in &groups {
+            assert!(entries.iter().all(|e| e.page == *page));
+            seen.extend(entries.iter().map(|e| e.label));
+        }
+        let flat: Vec<&str> = search("voice").iter().take(12).map(|e| e.label).collect();
+        assert_eq!(seen.len(), flat.len());
+        assert!(flat.iter().all(|label| seen.contains(label)));
+        // The best hit's page leads, and the limit is honoured.
+        assert_eq!(groups[0].1[0].label, search("voice")[0].label);
+        assert_eq!(grouped("voice", 3).iter().map(|(_, e)| e.len()).sum::<usize>(), 3);
+        assert!(grouped("", 12).is_empty());
+        assert!(grouped("zzzzqq", 12).is_empty());
     }
 
     #[test]
@@ -660,10 +711,12 @@ mod tests {
     #[test]
     fn partial_prefixes_already_show_the_agent() {
         // Typed letter by letter, the agent rows are there from "ag" on
-        // and stay at the top through "age".
+        // and stay at the top through "age". The screen agent's own
+        // label matches "age" outright, so Assistant sits just below it.
         for query in ["ag", "age", "agen", "agent"] {
             let hits = search(query);
-            assert!(hits.iter().take(5).any(|e| e.label == "Assistant" && e.page == "ai"), "{query}: {:?}", hits.iter().take(5).map(|e| e.label).collect::<Vec<_>>());
+            assert!(hits.iter().take(8).any(|e| e.label == "Assistant" && e.page == "ai"), "{query}: {:?}", hits.iter().take(8).map(|e| e.label).collect::<Vec<_>>());
+            assert!(hits.iter().take(5).any(|e| e.label == "Screen agent" && e.page == "ai"), "{query}");
             assert!(hits.iter().take(5).any(|e| e.label.contains("gent")), "{query}");
         }
         assert_eq!(search("age").first().map(|e| e.label), Some("Agents"));

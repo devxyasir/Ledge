@@ -29,6 +29,68 @@ pub struct Plan {
     pub spare: u32,
 }
 
+/// What one connected coding agent has been doing on this PC, read from
+/// the files it leaves behind. Every field may be missing: a tool that
+/// wrote nothing down shows as unknown, never as a made-up zero. Only
+/// counts, times and the model name are kept — never prompt text, never
+/// anything from a credentials file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentStat {
+    /// `claude`, `codex` or `opencode`.
+    pub id: String,
+    /// The model it last used, or the one its settings name.
+    pub model: String,
+    /// Sessions found on this PC; `None` when nobody counted.
+    pub sessions: Option<u64>,
+    /// Tokens in the newest reading (see `tokens_what` for whose).
+    pub tokens: Option<u64>,
+    /// Which tokens those are, in plain words for the hover card.
+    pub tokens_what: &'static str,
+    /// What the newest session cost, when the tool says so.
+    pub cost_usd: Option<f64>,
+    /// Last activity, Unix seconds; 0 when unknown.
+    pub last: i64,
+}
+impl AgentStat {
+    pub fn new(id: &str) -> AgentStat {
+        AgentStat { id: id.into(), ..Default::default() }
+    }
+    /// Fill the gaps from another reading of the same agent; what is
+    /// already known, and the newest activity, win.
+    pub fn fill(&mut self, other: AgentStat) {
+        if self.model.is_empty() {
+            self.model = other.model;
+        }
+        if self.sessions.is_none() {
+            self.sessions = other.sessions;
+        }
+        if self.tokens.is_none() {
+            self.tokens = other.tokens;
+            self.tokens_what = other.tokens_what;
+        }
+        if self.cost_usd.is_none() {
+            self.cost_usd = other.cost_usd;
+        }
+        self.last = self.last.max(other.last);
+    }
+}
+
+/// A token count in plain words: `950`, `12.4k`, `1.2M`.
+pub fn tokens_text(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_499 => {
+            let v = n as f64 / 1_000.0;
+            if v >= 100.0 {
+                format!("{v:.0}k")
+            } else {
+                format!("{v:.1}k")
+            }
+        }
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
 /// Something worth telling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turn {
@@ -172,6 +234,101 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
     })
+}
+
+fn clean_model(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string()
+}
+fn count(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|x| x.as_u64().or_else(|| x.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64)))
+}
+
+/// Claude Code's side of the status line JSON: the model, how full the
+/// context is, and what the session cost. The limits themselves are
+/// `claude` above; this is the hover card's half.
+pub fn claude_stat(json: &str, seen: i64) -> AgentStat {
+    let mut st = AgentStat { last: seen, ..AgentStat::new("claude") };
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return st };
+    st.model = clean_model(v.pointer("/model/display_name").and_then(Value::as_str).or_else(|| v.pointer("/model/id").and_then(Value::as_str)).unwrap_or(""));
+    let ctx = v.get("context_window");
+    let tokens = count(ctx.and_then(|c| c.get("total_input_tokens"))).unwrap_or(0) + count(ctx.and_then(|c| c.get("total_output_tokens"))).unwrap_or(0);
+    if tokens > 0 {
+        st.tokens = Some(tokens);
+        st.tokens_what = "context tokens";
+    }
+    st.cost_usd = v.pointer("/cost/total_cost_usd").and_then(Value::as_f64).filter(|c| *c >= 0.0);
+    st
+}
+
+/// The model a settings file names, for Claude Code (`model`) and
+/// OpenCode (`model`, as `provider/model`). Nothing else is read.
+pub fn settings_model(json: &str) -> String {
+    serde_json::from_str::<Value>(json).ok().and_then(|v| v.get("model").and_then(Value::as_str).map(clean_model)).unwrap_or_default()
+}
+
+/// The model Codex's `config.toml` names. One key at the top level; the
+/// rest of the file, and `auth.json` beside it, are never touched.
+pub fn codex_config_model(toml: &str) -> String {
+    for line in toml.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("model") {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                return clean_model(value.trim().trim_matches(['"', '\'']));
+            }
+        }
+    }
+    String::new()
+}
+
+/// Codex's side of a session file: the model from the newest turn, and
+/// the token total of the newest `token_count` event. The limits are
+/// `codex` above, from the same lines.
+pub fn codex_stat(jsonl: &str, seen: i64) -> AgentStat {
+    let mut st = AgentStat { last: seen, ..AgentStat::new("codex") };
+    for line in jsonl.lines().rev() {
+        if st.model.is_empty() && line.contains("\"model\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                st.model = clean_model(v.pointer("/payload/model").and_then(Value::as_str).or_else(|| v.pointer("/payload/info/model").and_then(Value::as_str)).unwrap_or(""));
+            }
+        }
+        if st.tokens.is_none() && line.contains("token_count") {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                let total = v.pointer("/payload/info/total_token_usage/total_tokens").or_else(|| v.pointer("/payload/info/total_token_usage/total"));
+                if let Some(n) = count(total).filter(|n| *n > 0) {
+                    st.tokens = Some(n);
+                    st.tokens_what = "tokens this session";
+                }
+            }
+        }
+        if !st.model.is_empty() && st.tokens.is_some() {
+            break;
+        }
+    }
+    st
+}
+
+/// One OpenCode message file (or one `message` row's JSON): the model,
+/// its tokens and when it finished. The caller adds a bounded number of
+/// the newest ones up; prompt and reply text are never looked at.
+pub fn opencode_message(json: &str) -> Option<AgentStat> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    if v.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let mut st = AgentStat::new("opencode");
+    st.model = clean_model(v.get("modelID").and_then(Value::as_str).unwrap_or(""));
+    let t = v.get("tokens");
+    let tokens: u64 = ["input", "output", "reasoning"].iter().filter_map(|k| count(t.and_then(|t| t.get(k)))).sum();
+    if tokens > 0 {
+        st.tokens = Some(tokens);
+        st.tokens_what = "tokens in recent replies";
+    }
+    // OpenCode counts in thousandths of a second.
+    st.last = v.pointer("/time/completed").and_then(Value::as_i64).map(|ms| ms / 1000).unwrap_or(0);
+    Some(st)
 }
 
 /// One of the files in which T3 Code keeps what it knows about a provider.
@@ -319,6 +476,33 @@ mod tests {
         assert_eq!((w.current(18000).used, win(80.0, 0, 0).current(5).used), (0.0, 80.0));
         assert_eq!((w.gone(9000), w.gone(-1), w.gone(18000)), (Some(0.5), None, None));
         assert_eq!((win(30.0, 7 * DAY, 7 * DAY).runs_out(5 * DAY), win(9.0, 18000, 18000).runs_out(10), win(50.0, 0, 0).runs_out(5)), (None, None, None));
+    }
+    #[test]
+    fn agent_stats_read_what_the_tools_leave() {
+        let s = claude_stat(
+            r#"{"model":{"id":"claude-sonnet-4","display_name":"Sonnet 4"},"cost":{"total_cost_usd":1.25},"context_window":{"total_input_tokens":12000,"total_output_tokens":3000},"rate_limits":{}}"#,
+            99,
+        );
+        assert_eq!((s.model.as_str(), s.tokens, s.cost_usd, s.last), ("Sonnet 4", Some(15000), Some(1.25), 99));
+        // Nothing written down is unknown, not zero.
+        let s = claude_stat("{}", 0);
+        assert_eq!((s.model.as_str(), s.tokens, s.cost_usd), ("", None, None));
+        assert_eq!(settings_model(r#"{"model":"anthropic/claude","apiKey":"never read"}"#), "anthropic/claude");
+        assert_eq!(settings_model("{"), "");
+        assert_eq!(codex_config_model("model = \"gpt-5-codex\"\n[profiles.x]\nmodel = \"other\"\n"), "gpt-5-codex");
+        assert_eq!(codex_config_model("[x]\nmodel = \"late\"\n"), "");
+        let f = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}},\"rate_limits\":{}}}\nbroken";
+        let s = codex_stat(f, 7);
+        assert_eq!((s.model.as_str(), s.tokens, s.last), ("gpt-5", Some(15), 7));
+        let m = opencode_message(r#"{"role":"assistant","modelID":"claude-sonnet-4","tokens":{"input":100,"output":40,"reasoning":10,"cache":{"read":999}},"time":{"completed":1700000000000},"parts":[{"text":"never read"}]}"#).unwrap();
+        assert_eq!((m.model.as_str(), m.tokens, m.last), ("claude-sonnet-4", Some(150), 1_700_000_000));
+        assert!(opencode_message(r#"{"role":"user","tokens":{"input":5}}"#).is_none());
+        assert!(opencode_message("nope").is_none());
+        // Filling gaps keeps what is known and the newest activity.
+        let mut a = AgentStat { model: "m".into(), last: 5, ..AgentStat::new("codex") };
+        a.fill(AgentStat { sessions: Some(3), tokens: Some(9), tokens_what: "tokens this session", last: 2, ..AgentStat::new("codex") });
+        assert_eq!((a.model.as_str(), a.sessions, a.tokens, a.last), ("m", Some(3), Some(9), 5));
+        assert_eq!([tokens_text(950), tokens_text(12_400), tokens_text(150_000), tokens_text(1_240_000)], ["950", "12.4k", "150k", "1.2M"]);
     }
     #[test]
     fn says_it_once() {
