@@ -530,7 +530,9 @@ impl App {
             self.after(Tick::Tip, 140);
         } else if windows.is_some() && self.shown.panel.is_none() {
             self.after(Tick::Tip, preview_rest);
-        } else if windows.is_none() && spot.is_some_and(|s| s.1.is_some()) {
+        } else if windows.is_none() && spot.is_some_and(|s| s.1.is_some()) && (self.shown.panel.is_none() || matches!(self.panel(), Some(What::Widget(ledge_core::config::Island::Ai)))) {
+            // Plain tooltips, and the agent stat cards inside the AI
+            // limits panel, where hovering a row is the point.
             self.after(Tick::Tip, rest);
         }
     }
@@ -594,14 +596,26 @@ impl App {
             // the line leaves no line here at all, it never reached us
             // (in trial mode the Windows taskbar window took it).
             let (s, r, mask) = (&self.screens[n], self.screens[n].corner_rect(&self.st), self.screens[n].corner_mask(&self.st));
+            let (line, frame) = (s.corner_line_rect(&self.st), s.corner_frame_rect(&self.st));
             crate::corner_log::trace(format!(
-                "press px=({px},{py}) units=({x:.1},{y:.1}) trial={} corner_at={corner} corner_visible={} corner_rect=({:.1},{:.1},{:.1}x{:.1}) mask_px=({},{},{},{}) scale={:.2} screen_px={}x{}",
+                "press px=({px},{py}) units=({x:.1},{y:.1}) edge={:?} trial={} corner_at={corner} in_strip={} in_line_frame={} corner_visible={} corner_rect=({:.1},{:.1},{:.1}x{:.1}) line_rect=({:.1},{:.1},{:.1}x{:.1}) frame_rect=({:.1},{:.1},{:.1}x{:.1}) mask_px=({},{},{},{}) scale={:.2} screen_px={}x{}",
+                self.st.cfg.bar.edge,
                 self.run.trial,
+                r.contains(x, y),
+                frame.contains(x, y),
                 s.corner_visible(&self.st),
                 r.x,
                 r.y,
                 r.w,
                 r.h,
+                line.x,
+                line.y,
+                line.w,
+                line.h,
+                frame.x,
+                frame.y,
+                frame.w,
+                frame.h,
                 mask.0,
                 mask.1,
                 mask.2,
