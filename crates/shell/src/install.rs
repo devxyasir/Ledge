@@ -126,6 +126,7 @@ pub fn uninstall() -> Done {
     taskbar::restore();
     let _ = claude_undo();
     // Connected coding agents must not be left calling a deleted program.
+    // Codex is read-only here: its hook, if any, was the user's own edit.
     let _ = hook_apply(Tool::OpenCode, false);
     let _ = hook_apply(Tool::Antigravity, false);
     set_autostart(false)?;
@@ -453,9 +454,30 @@ pub fn opencode_info() -> Option<ledge_core::router::OpenCodeInfo> {
     Some(ledge_core::router::OpenCodeInfo { path: path.to_string_lossy().into_owned(), version })
 }
 
-/// Look again at all three, for the Settings rows.
+/// Where Codex keeps its files. `CODEX_HOME` wins, as Codex itself does.
+pub fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| folder("USERPROFILE", ".codex"))
+}
+
+/// Codex, read-only: the program on `PATH` or its home folder, and
+/// whether a hook in `hooks.json` / `config.toml` already calls this
+/// copy of Ledge. Ledge never writes Codex's files and never reads
+/// `auth.json`; connecting stays the user's own edit, and the panel
+/// only reports how it stands.
+pub fn codex_detect() -> Detect {
+    let home = codex_home();
+    let found = on_path(&["codex.exe", "codex.cmd", "codex.bat", "codex"]) || home.is_dir();
+    let hooks = read_opt(&home.join("hooks.json")).ok().flatten();
+    let config = read_opt(&home.join("config.toml")).ok().flatten();
+    let exes = exe_spellings();
+    let exes: Vec<&str> = exes.iter().map(String::as_str).collect();
+    detect(found, hooks::codex_state(hooks.as_deref(), config.as_deref(), &exes))
+}
+
+/// Look again at all of them, for the Settings rows and the AI panel.
 pub fn refresh_detect(st: &mut crate::state::State) {
     st.claude_detect = claude_detect();
+    st.codex_detect = codex_detect();
     st.opencode_detect = hook_detect(Tool::OpenCode);
     st.opencode_info = opencode_info();
     st.antigravity_detect = hook_detect(Tool::Antigravity);
@@ -465,8 +487,13 @@ pub fn refresh_detect(st: &mut crate::state::State) {
 /// The last thing a connected agent reported, in plain words, if anything:
 /// its newest session event, ageing a stale `Working` to idle.
 pub fn hook_status(tool: Tool) -> Option<String> {
+    agent_status(tool.id())
+}
+
+/// The same, by source name, for Claude Code and Codex too.
+pub fn agent_status(source: &str) -> Option<String> {
     let now = util::now();
-    let latest = ledge_platform::agents::read_events(&agents_dir(), now).into_iter().filter(|a| a.source == tool.id()).max_by_key(|a| a.since)?;
+    let latest = ledge_platform::agents::read_events(&agents_dir(), now).into_iter().filter(|a| a.source == source).max_by_key(|a| a.since)?;
     let word = match latest.phase_now(now) {
         ledge_core::agents::Phase::Working => tr("working"),
         ledge_core::agents::Phase::Approval | ledge_core::agents::Phase::Question => tr("needs you"),
@@ -615,7 +642,7 @@ pub fn router_opencode_restore(previous: Option<&ledge_core::router::OpenCodePre
 /// every failure here is silent and the exit code stays 0. Only the folder,
 /// session id and phase are kept — never prompts or tool arguments.
 pub fn agent_hook(source: &str, event: &str) {
-    if !matches!(source, "claude" | "opencode" | "antigravity") {
+    if !matches!(source, "claude" | "codex" | "opencode" | "antigravity") {
         return;
     }
     let mut input = String::new();
