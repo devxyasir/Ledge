@@ -7,7 +7,7 @@ use ledge_core::date::Date;
 use ledge_core::edit::TextBox;
 use ledge_core::feeds::{Town, Weather};
 use ledge_core::ics::Event;
-use ledge_core::release::{Release, Version};
+use ledge_core::release::{CheckState, Release, UpdateStatus, Version};
 use ledge_core::stash::{Sort, Stash};
 use ledge_core::store::{OwnEvent, ScreenTime, Todo};
 use ledge_core::tasks::Task;
@@ -68,6 +68,8 @@ pub enum Menu {
     Uninstall(String),
     File(String),
     Bar,
+    /// The clock island's own menu.
+    Clock,
     Power,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
@@ -80,16 +82,38 @@ pub enum Page {
     Look,
     Bar,
     Home,
+    Windows,
     Search,
     Alerts,
     Keys,
+    Agents,
     Ai,
     Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 13] =
+        [Page::Look, Page::Bar, Page::Home, Page::Windows, Page::Search, Page::Keys, Page::Agents, Page::Ai, Page::Feeds, Page::Alerts, Page::General, Page::Privacy, Page::About];
+    /// The key the settings search catalogue and `Config::reset_page`
+    /// know this page by.
+    pub fn key(self) -> &'static str {
+        match self {
+            Page::General => "general",
+            Page::Look => "look",
+            Page::Bar => "bar",
+            Page::Home => "home",
+            Page::Windows => "windows",
+            Page::Search => "search",
+            Page::Alerts => "alerts",
+            Page::Keys => "keys",
+            Page::Agents => "agents",
+            Page::Ai => "ai",
+            Page::Feeds => "feeds",
+            Page::Privacy => "privacy",
+            Page::About => "about",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,6 +163,8 @@ pub enum Slide {
     App(String),
     Seek,
     Tint,
+    IconSize,
+    HoverDelay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +206,13 @@ pub enum Act {
     /// Put every window away to show the desktop, or bring back what was put away.
     ShowDesktop,
     ClearRecent,
+    /// Pin or unpin a recent file in Start, by path.
+    PinRecent(String),
+    /// Open a recently closed app again (the app, not its old state).
+    ReopenClosed(String),
+    /// Open a folder, when it really is one: an agent project's
+    /// folder comes from an event file, so it is checked first.
+    OpenFolder(String),
     AgentSend,
     /// The mic button: push-to-talk record, or the listening switch.
     AgentMic,
@@ -218,6 +251,9 @@ pub enum Act {
     Field(Field),
     Submit(Field),
     Slide(Slide),
+    /// A scrollbar arrow: one step in this direction, -1 or 1, on the
+    /// surface the action started on.
+    ScrollStep(i8),
     Result(usize),
     Session(Session),
     Wifi(bool),
@@ -231,6 +267,10 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    /// Pin or unpin this background icon on the bar.
+    TrayPin(usize),
+    /// Quick settings: choosing which background icons to pin, or not.
+    TrayPinMode,
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
@@ -238,6 +278,12 @@ pub enum Act {
     Copy(String),
     Town(Town),
     Set(Change),
+    /// Jump from the settings search to a page and highlight its row.
+    SettingsJump(Page, &'static str),
+    /// Put one settings page back to its defaults.
+    SettingsReset(Page),
+    /// Back to the settings as they were when this page was opened.
+    SettingsUndo,
     Autostart(bool),
     ClaudeSetup,
     /// Show what connecting/disconnecting a coding agent would change.
@@ -245,19 +291,40 @@ pub enum Act {
     /// Apply the change the preview showed.
     HookApply(&'static str, bool),
     HookCancel,
-    /// 9Router: look for it, consent to the model list, pick, apply, restore.
+    /// 9Router's toggle. On: look for it, show install options when it is
+    /// missing, the consent checklist the first time, then start it on
+    /// 127.0.0.1 and list its models. Off: stop the server Ledge started
+    /// and put back the previous OpenCode/assistant config.
+    RouterToggle,
+    /// Look again while on (after installing or updating it by hand).
     RouterCheck,
+    /// Flip one consent confirmation: 0 password, 1 loopback, 2 tunnel.
+    RouterConfirm(u8),
+    /// Agree to the checklist: start the server and fetch the models.
     RouterConsent,
+    /// Try starting/fetching again after a failure.
+    RouterRetry,
+    /// Copy the install command. Copy only: Ledge never installs it.
+    RouterCopyInstall,
     RouterModel(String),
-    RouterApply,
-    RouterRestore,
-    RouterCancel,
+    RouterApplyOpenCode,
+    RouterRestoreOpenCode,
+    RouterApplyAssistant,
+    RouterRestoreAssistant,
     /// Ask for a new version now.
     LookForUpdate,
     Update,
     ColorPicker,
     Quit,
     RestartExplorer,
+}
+
+/// Something that can be dragged into another program: a thing from
+/// the stash, or a recent file card from Start.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Take {
+    Stash(u64),
+    File(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,6 +344,9 @@ pub struct Hit {
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
     pub score: i32,
+    /// The browser profile this result belongs to, when known honestly:
+    /// a window's own profile, or an app's only profile. Shown as a chip.
+    pub profile: Option<os::browsers::WindowProfile>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -328,18 +398,21 @@ pub enum To {
 pub struct Update {
     /// The newest one, which may be the one that is running.
     pub release: Option<Release>,
+    /// The install side of it. Looking for a version is `check`, not a stage:
+    /// a check can fail while a version found earlier waits to be installed.
     pub stage: Stage,
-    /// When GitHub answered last, in local time.
-    pub looked: Option<i64>,
+    /// The last check: running, up to date, found, or failed, and when it
+    /// finished. This is what Settings > About shows.
+    pub check: CheckState,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Stage {
     #[default]
     Rest,
-    Looking,
     Fetching(f32),
     /// In place; this copy is about to end.
     Ready,
+    /// The install did not work; this version keeps running.
     Failed(String),
 }
 impl Update {
@@ -347,8 +420,25 @@ impl Update {
     pub fn newer(&self) -> Option<&Release> {
         self.release.as_ref().filter(|r| r.version > Version::own())
     }
+    /// An install is running.
     pub fn busy(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
+    }
+    /// A check is running, asked for or by the clock.
+    pub fn checking(&self) -> bool {
+        self.check.checking()
+    }
+    /// "Install update" may run now.
+    pub fn can_install(&self) -> bool {
+        self.check.can_install(self.newer().is_some(), self.busy())
+    }
+    /// The one status line Settings shows.
+    pub fn status(&self) -> UpdateStatus {
+        let failed = match &self.stage {
+            Stage::Failed(e) => Some(e.as_str()),
+            _ => None,
+        };
+        self.check.status(self.newer().map(|r| r.version), self.busy(), failed)
     }
 }
 
@@ -384,6 +474,20 @@ pub enum Pill {
     Idle,
 }
 
+/// A preview card held by the pointer inside its panel.
+#[derive(Clone, Debug)]
+pub struct PreviewDrag {
+    pub group: String,
+    pub hwnd: isize,
+    /// The order as it stands if the card is let go now.
+    pub order: Vec<isize>,
+    /// The card's left and top edges in panel coordinates, following
+    /// the pointer, so it can be dragged to another row as well as
+    /// sideways.
+    pub x: f32,
+    pub y: f32,
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -403,6 +507,15 @@ pub struct State {
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
+    /// The order preview cards were dragged into, per app or profile
+    /// group id, remembered while those windows live. Dead windows are
+    /// pruned and new ones append (see `preview_windows`).
+    pub preview_order: HashMap<String, Vec<isize>>,
+    /// A preview card being dragged to a new place in its panel: the
+    /// order it would land in, and where its left edge stands in the
+    /// panel while it follows the pointer. Nothing is remembered
+    /// until it is let go.
+    pub preview_drag: Option<PreviewDrag>,
     pub taskbar_pins: Vec<String>,
     /// The same pins as Windows keeps them.
     pub shortcuts: Vec<ledge_core::tasks::Shortcut>,
@@ -410,6 +523,8 @@ pub struct State {
     pub wanted: RefCell<HashSet<String>>,
 
     pub track: Option<os::media::Track>,
+    /// Every player there is, the followed one (`track`) among them.
+    pub players: Vec<os::media::Track>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
@@ -434,6 +549,9 @@ pub struct State {
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
+    /// Quick settings is choosing background icons to pin to the bar:
+    /// a click pins or unpins instead of telling the program.
+    pub tray_pin_mode: bool,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
@@ -449,6 +567,9 @@ pub struct State {
     pub wallpaper: Option<Rc<Bitmap>>,
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String, i64)>,
+    /// Apps whose last window closed a moment ago: app id and when, in
+    /// local seconds, newest first. Memory only, never saved.
+    pub closed_apps: Vec<(String, i64)>,
     pub timer: Option<Timer>,
     pub stopwatch: Stopwatch,
 
@@ -472,6 +593,9 @@ pub struct State {
     /// pointing at an old Ledge and needing repair (design 5.1).
     pub claude_detect: ledge_core::hooks::Detect,
     pub opencode_detect: ledge_core::hooks::Detect,
+    /// OpenCode's path and version from read-only detection (files only,
+    /// never executed); `None` is not detected.
+    pub opencode_info: Option<ledge_core::router::OpenCodeInfo>,
     pub antigravity_detect: ledge_core::hooks::Detect,
     /// (tool id, connecting, diff text) waiting for the user's second click.
     pub hook_preview: Option<(&'static str, bool, String)>,
@@ -485,19 +609,67 @@ pub struct State {
     pub agent_status: String,
     pub agent_key_saved: bool,
     pub router: RouterUi,
+    /// The settings as they were when the open settings page was
+    /// opened, for its Undo. One level: the page you are on.
+    pub settings_snapshot: Option<(Page, Config)>,
+    /// Settings is the open panel, so a reopen after a restart of the
+    /// surfaces does not take a fresh snapshot over the old one.
+    pub settings_open: bool,
+    /// The settings row a search jump landed on, by its English
+    /// label, highlighted until another page is chosen by hand.
+    pub settings_highlight: Option<&'static str>,
 }
 
-/// The 9Router consent flow, in memory only. Nothing here runs until the
-/// user clicks: check, then consent, then pick a model, then apply.
-#[derive(Clone, Debug, Default)]
+/// The 9Router toggle, in memory only. Nothing runs until the user turns
+/// it on: check, install options when missing, the three consent points
+/// the first time, then start on 127.0.0.1 and list the models. Off
+/// stops only the server Ledge started (`server_pid`) and restores the
+/// previous config. `opencode_model` mirrors the file itself, so the
+/// applied status and its Restore show even while the toggle is off.
+#[derive(Clone, Debug)]
 pub struct RouterUi {
+    pub on: bool,
+    pub phase: ledge_core::router::Phase,
     pub checked: bool,
     pub busy: bool,
     pub found: Option<ledge_platform::router::Found>,
+    pub consent: ledge_core::router::Consent,
+    /// Agreed earlier this session: turning on again starts straight away.
     pub consented: bool,
+    /// The server process Ledge started, by pid. `None` while off, and
+    /// `None` when the answering server is the user's own.
+    pub server_pid: Option<u32>,
+    /// A server is answering on 127.0.0.1:20128 (ours or the user's).
+    pub server_running: bool,
+    /// The install command was just copied, for the button's label.
+    pub copied_install: bool,
     pub models: Vec<String>,
     pub chosen: Option<String>,
     pub error: String,
+    /// The OpenCode diff preview for the chosen model, or why it is refused.
+    pub opencode_preview: Result<String, String>,
+    pub opencode_model: Option<String>,
+}
+impl Default for RouterUi {
+    fn default() -> Self {
+        RouterUi {
+            on: false,
+            phase: Default::default(),
+            checked: false,
+            busy: false,
+            found: None,
+            consent: Default::default(),
+            consented: false,
+            server_pid: None,
+            server_running: false,
+            copied_install: false,
+            models: vec![],
+            chosen: None,
+            error: String::new(),
+            opencode_preview: Ok(String::new()),
+            opencode_model: None,
+        }
+    }
 }
 
 impl State {
@@ -520,11 +692,14 @@ impl State {
             agents: None,
             tasks: vec![],
             order: vec![],
+            preview_order: Default::default(),
+            preview_drag: None,
             taskbar_pins: vec![],
             shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
             track: None,
+            players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
@@ -545,6 +720,7 @@ impl State {
             shot: None,
             volume_until: None,
             tray: vec![],
+            tray_pin_mode: false,
             weather: None,
             towns: vec![],
             events: vec![],
@@ -559,6 +735,7 @@ impl State {
             wallpaper: None,
             wallpapers: vec![],
             recent: vec![],
+            closed_apps: vec![],
             timer: None,
             stopwatch: Stopwatch::default(),
             tab: Tab::Stash,
@@ -576,6 +753,7 @@ impl State {
             monitor: 0,
             claude_detect: Default::default(),
             opencode_detect: Default::default(),
+            opencode_info: None,
             antigravity_detect: Default::default(),
             hook_preview: None,
             autostart: false,
@@ -585,6 +763,9 @@ impl State {
             agent_status: String::new(),
             agent_key_saved: false,
             router: RouterUi::default(),
+            settings_snapshot: None,
+            settings_open: false,
+            settings_highlight: None,
         }
     }
     pub fn today(&self) -> Date {
@@ -640,6 +821,71 @@ impl State {
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
     }
+    /// The app buttons one screen's bar shows, in bar order. With the
+    /// per-screen filter on, an open app stands only on the screens
+    /// its windows are on; pinned apps with no window stand everywhere.
+    pub fn tasks_on(&self, monitor: isize) -> Vec<&Task> {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                let monitors: Vec<isize> = t.windows.iter().filter_map(|h| self.wins.iter().find(|w| w.hwnd == *h).map(|w| w.monitor)).collect();
+                // Windows we cannot place count as here, so an app never
+                // vanishes from every bar over a stale list.
+                let monitors = if monitors.is_empty() && !t.windows.is_empty() { vec![monitor] } else { monitors };
+                ledge_core::tasks::shows_on_screen(self.cfg.bar.apps_per_screen, &monitors, monitor)
+            })
+            .collect()
+    }
+    /// The background icons pinned to the bar that are here now, by
+    /// their place in `tray`, in pin order.
+    pub fn pinned_tray(&self) -> Vec<usize> {
+        let keys: Vec<String> = self.tray.iter().map(|i| i.key()).collect();
+        ledge_core::tray_pins::shown(&self.cfg.bar.tray_pins, &keys).into_iter().filter(|i| !self.tray[*i].hidden && !self.tray[*i].of_windows() && self.tray[*i].image.is_some()).collect()
+    }
+    pub fn tray_pinned(&self, i: usize) -> bool {
+        self.tray.get(i).is_some_and(|t| ledge_core::tray_pins::is_pinned(&self.cfg.bar.tray_pins, &t.key()))
+    }
+    /// The windows one preview panel shows, in the order its cards
+    /// stand: the order they were dragged into for this app or profile
+    /// group while they live, new windows appended, dead ones gone.
+    /// Without a dragged order, the order the windows were opened in,
+    /// not front to back: that changes with every click, so the cards
+    /// would trade places between one look and the next.
+    pub fn preview_windows(&self, id: &str) -> Vec<isize> {
+        // `id` is a bar group: with one icon per profile, only that
+        // profile's windows preview. Without a task for it, the app's.
+        let mut list: Vec<isize> = match self.tasks.iter().find(|t| t.id == id) {
+            Some(t) => t.windows.iter().copied().filter(|h| self.wins.iter().any(|w| w.hwnd == *h)).collect(),
+            None => self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).map(|w| w.hwnd).collect(),
+        };
+        list.sort_unstable();
+        let saved = match &self.preview_drag {
+            Some(d) if d.group == id => Some(&d.order),
+            _ => self.preview_order.get(id),
+        };
+        match saved {
+            Some(saved) => ledge_core::layout::apply_order(&list, saved),
+            None => list,
+        }
+    }
+    /// The windows one preview panel shows, in the order its cards
+    /// stand on screen: `preview_windows`, grouped by browser
+    /// profile when that is switched on. Dragging and the keyboard
+    /// move cards in this order, and it is what gets remembered.
+    pub fn preview_display(&self, id: &str) -> Vec<isize> {
+        let list = self.preview_windows(id);
+        if !self.cfg.windows.group_by_profile {
+            return list;
+        }
+        let keys: Vec<Option<String>> = list.iter().map(|h| self.wins.iter().find(|w| w.hwnd == *h).and_then(|w| w.profile.as_ref()).map(|p| format!("{}\0{}", p.browser, p.dir))).collect();
+        ledge_core::layout::group_order(&keys).into_iter().map(|i| list[i]).collect()
+    }
+    /// The named profile behind a per-profile bar icon, from its windows.
+    /// Nothing for a plain app icon or an unknown-profile group.
+    pub fn task_profile(&self, t: &Task) -> Option<&os::browsers::WindowProfile> {
+        let group = t.profile.as_ref().filter(|g| g.known())?;
+        t.windows.iter().filter_map(|h| self.wins.iter().find(|w| w.hwnd == *h)).find_map(|w| w.profile.as_ref().filter(|p| p.browser == group.browser && p.dir == group.dir))
+    }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
@@ -683,7 +929,7 @@ impl State {
     }
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
-        t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
+        t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.app) && self.agents.iter().flatten().any(|a| a.phase.waits())
     }
     /// An event starting within the hour.
     fn next_event(&self) -> Option<usize> {
@@ -712,7 +958,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_holiday_lasts_all_day() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
         let d = Date::new(2026, 12, 24);
         st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
         for day in [d, d.add(1)] {

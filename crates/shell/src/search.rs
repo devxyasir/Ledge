@@ -34,7 +34,34 @@ const PAGES: &[(&str, &str, char)] = &[
 ];
 
 fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, score: i32) -> Hit {
-    Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
+    Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score, profile: None }
+}
+
+/// The profile an app result may name: the only profile among its open
+/// windows, or the browser's only profile when none is open. With
+/// several profiles in play the result says nothing rather than guess
+/// which person launching it would reach.
+fn app_profile(st: &State, id: &str) -> Option<ledge_platform::browsers::WindowProfile> {
+    let mut open: Vec<&ledge_platform::browsers::WindowProfile> = vec![];
+    for w in st.wins.iter().filter(|w| st.owner.get(&w.hwnd).is_some_and(|o| o == id)) {
+        match &w.profile {
+            Some(p) => {
+                if !open.iter().any(|q| q.browser == p.browser && q.dir == p.dir) {
+                    open.push(p);
+                }
+            }
+            // A browser window whose profile is unknown could be anyone.
+            None if ledge_core::profiles::profile_browser(&w.exe).is_some() => return None,
+            None => {}
+        }
+    }
+    match open.as_slice() {
+        [p] => return Some((*p).clone()),
+        [] => {}
+        _ => return None,
+    }
+    let target = st.app(id).map_or("", |a| a.target.as_str());
+    ledge_platform::browsers::only_profile(ledge_core::profiles::profile_browser(target)?)
 }
 
 pub fn app_hit(st: &State, id: &str, score: i32) -> Hit {
@@ -42,6 +69,7 @@ pub fn app_hit(st: &State, id: &str, score: i32) -> Hit {
     let game = id.starts_with("steam:");
     let mut h = hit(&st.app_name(id), "", IconRef::App(key), if game { tr("Game") } else { tr("App") }, Act::Launch(id.into()), score);
     h.more = with_app(st, id).concat();
+    h.profile = app_profile(st, id);
     h
 }
 /// Where the program of an app is.
@@ -117,7 +145,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     for a in &st.apps {
         if let Some(s) = search::score(q, &a.name) {
             // Something already open or pinned is more likely to be meant.
-            let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
+            let known = st.tasks.iter().any(|t| t.app == a.id) as i32 * 25;
             v.push(app_hit(st, &a.id, s + known));
         }
     }
@@ -153,7 +181,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if q.chars().count() >= 3 {
             if let Some(s) = search::score(q, &w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
-                v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
+                let mut h = hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70);
+                h.profile = w.profile.clone();
+                v.push(h);
             }
         }
     }
@@ -182,7 +212,7 @@ pub fn refresh(st: &State, query: &str, previous: &[Hit]) -> Vec<Hit> {
 mod tests {
     use super::*;
     fn state() -> State {
-        let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false };
+        let look = ledge_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
         let mut st = State::new(Default::default(), look);
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| ledge_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
@@ -199,6 +229,45 @@ mod tests {
         assert_eq!(first("shut"), "Shut down");
         assert_eq!(first("how tall is the eiffel tower"), "how tall is the eiffel tower");
         assert!(results(&st, "  ").is_empty());
+    }
+    #[test]
+    fn browser_results_name_their_profile_only_when_known() {
+        let mut st = state();
+        st.apps.push(ledge_platform::apps::App { id: "chrome".into(), name: "Google Chrome".into(), target: r"C:\Chrome\chrome.exe".into(), ..Default::default() });
+        let win = |hwnd, title: &str, dir: &str, name: &str| ledge_platform::wins::Win {
+            hwnd,
+            title: title.into(),
+            aumid: "chrome".into(),
+            exe: "chrome.exe".into(),
+            pid: 1,
+            minimized: false,
+            monitor: 1,
+            profile: Some(ledge_platform::browsers::WindowProfile { browser: "Chrome".into(), dir: dir.into(), name: name.into(), picture: None }),
+        };
+        st.wins = vec![win(1, "Inbox - Google Chrome", "Default", "Work")];
+        st.owner.insert(1, "chrome".into());
+        // The window result carries its own profile; so does the app
+        // result while only that one profile is open.
+        let v = results(&st, "inbox");
+        let window = v.iter().find(|h| matches!(h.act, Act::Window(1))).unwrap();
+        assert_eq!(window.profile.as_ref().map(|p| p.name.as_str()), Some("Work"));
+        let app = results(&st, "chrome").into_iter().find(|h| matches!(&h.act, Act::Launch(id) if id == "chrome")).unwrap();
+        assert_eq!(app.profile.as_ref().map(|p| p.name.as_str()), Some("Work"));
+        // A second profile opens: the app result no longer guesses, each
+        // window result still names its own.
+        st.wins.push(win(2, "Photos - Google Chrome", "Profile 2", "Personal"));
+        st.owner.insert(2, "chrome".into());
+        let app = results(&st, "chrome").into_iter().find(|h| matches!(&h.act, Act::Launch(id) if id == "chrome")).unwrap();
+        assert!(app.profile.is_none());
+        let v = results(&st, "photos");
+        let window = v.iter().find(|h| matches!(h.act, Act::Window(2))).unwrap();
+        assert_eq!(window.profile.as_ref().map(|p| p.name.as_str()), Some("Personal"));
+        // A window of unknown profile gets no chip, and neither does a
+        // plain app.
+        st.wins[0].profile = None;
+        let v = results(&st, "inbox");
+        assert!(v.iter().find(|h| matches!(h.act, Act::Window(1))).unwrap().profile.is_none());
+        assert!(results(&st, "notep")[0].profile.is_none());
     }
     #[test]
     fn pinning_from_the_results_can_be_taken_back() {
