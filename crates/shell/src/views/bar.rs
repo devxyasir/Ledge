@@ -277,10 +277,16 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
             });
             let now = ledge_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
-            chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
-                f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-                f.gap(7.0);
-                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+            chunk(f, tr("Calendar"), now, Act::Toggle(What::Calendar), &mut |f| {
+                if st.cfg.clock.show_date {
+                    f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
+                    f.gap(7.0);
+                }
+                let mut t = st.clock(minutes(st.now));
+                if st.cfg.clock.show_seconds {
+                    t = format!("{t}:{:02}", st.now.rem_euclid(60));
+                }
+                f.sized(&t, &st.clock(20 * 60), 13.5, 600, c.text);
             });
             f.gap(6.0);
             return;
@@ -430,9 +436,24 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
-            let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
+            // Browser profiles among this app's windows, each once.
+            let mut profiles: Vec<&ledge_platform::browsers::WindowProfile> = vec![];
+            for h in &t.windows {
+                if let Some(p) = st.wins.iter().find(|w| w.hwnd == *h).and_then(|w| w.profile.as_ref()) {
+                    if !profiles.iter().any(|q| q.browser == p.browser && q.dir == p.dir) {
+                        profiles.push(p);
+                    }
+                }
+            }
+            let spoken = if profiles.is_empty() {
+                format!("{name}{open}")
+            } else {
+                let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+                format!("{name}{open}, {} {}", names.join(", "), tr("profile"))
+            };
+            let s = ui.spot(r.center(38.0, 34.0), &spoken, 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-            s.tip = Some(name.clone());
+            s.tip = Some(if profiles.is_empty() { name.clone() } else { format!("{name} · {}", profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")) });
             s.drag = Some(t.id.clone());
             s.pic = s.drag.clone();
             let icon = rect(r.cx() - ICON / 2.0, r.cy() - ICON / 2.0 - 1.0, ICON, ICON);
@@ -442,6 +463,17 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 None => Drawn::Letter(name),
             };
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
+            // The profile badge: the active window's profile, else the first
+            // one open. Its picture, or its first letter until it loads.
+            let badge_profile = st.wins.iter().find(|w| w.hwnd == st.active && t.windows.contains(&w.hwnd)).and_then(|w| w.profile.as_ref()).or_else(|| profiles.first().copied());
+            if let Some(p) = badge_profile {
+                let badge = rect(icon.right() - 7.0, icon.bottom() - 7.0, 14.0, 14.0);
+                let draw = match p.picture.as_ref().and_then(|f| ui.st.icon(f)) {
+                    Some(b) => Drawn::Icon(b, 1.0),
+                    None => Drawn::Letter(p.name.clone()),
+                };
+                ui.out.sprites.push(Sprite { key: format!("profile:{}:{}", t.id, p.dir), r: badge, draw, magnify: false });
+            }
             if !t.windows.is_empty() {
                 let w = if on {
                     16.0

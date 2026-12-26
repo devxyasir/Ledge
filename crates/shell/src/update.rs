@@ -92,6 +92,26 @@ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
     if b.len() as u64 != r.size || sha256(&b) != r.sum {
         return Err(tr("What arrived is not what was published").into());
     }
+    // Once signing is on, the SHA-256 sum is not enough: the release must
+    // carry a minisign signature from the embedded key. Missing, broken or
+    // wrongly signed means nothing is installed and this version stays.
+    if release::signing_on() {
+        let refused = || tr("The update is not signed correctly, so it was not installed").to_string();
+        if r.sig_url.is_empty() {
+            return Err(refused());
+        }
+        let sig = match web::fetch(&r.sig_url, 64 << 10, |_| {}) {
+            Err(e) if web::missing(&e) => {
+                let path = r.sig_api.strip_prefix("https://api.github.com/").unwrap_or(&r.sig_api);
+                gh(&["-H", "Accept: application/octet-stream", path]).ok_or_else(refused)?
+            }
+            b => b.map_err(|e| e.message())?,
+        };
+        let sig = String::from_utf8(sig).map_err(|_| refused())?;
+        if !release::check_signature(&b, Some(&sig)) {
+            return Err(refused());
+        }
+    }
     Ok(b)
 }
 
@@ -197,7 +217,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("ledge.exe");
         std::fs::write(&exe, "the old one").unwrap();
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        let r = Release {
+            version: release::Version(9, 9, 9),
+            notes: vec![],
+            url: String::new(),
+            api: String::new(),
+            size: 0,
+            sum: String::new(),
+            page: String::new(),
+            sig_url: String::new(),
+            sig_api: String::new(),
+        };
         assert!(replace(&exe, b"not a program", &r, false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

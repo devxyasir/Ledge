@@ -344,6 +344,25 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.out.caret = Some(rect(a.x + caret - shift, a.cy() - size * 0.7, 1.6, size * 1.4));
         }
     }
+    /// A browser profile as a small pill: picture and name. Drawn ending at
+    /// `r`'s right edge; returns the width it took.
+    pub fn profile_chip(&self, r: Rect, profile: &ledge_platform::browsers::WindowProfile) -> f32 {
+        let name_w = self.p.measure(&profile.name, 10.5, 600).min(110.0);
+        let w = name_w + 34.0;
+        let pill = rect(r.right() - w, r.cy() - 9.0, w, 18.0);
+        self.p.fill(pill, 9.0, self.c.card);
+        let pic = rect(pill.x + 3.0, pill.y + 3.0, 12.0, 12.0);
+        match profile.picture.as_ref().and_then(|f| self.st.icon(f)) {
+            Some(b) => self.p.image(&b, pic, 6.0, 1.0),
+            None => {
+                self.p.fill(pic, 6.0, self.c.accent.alpha(0.35));
+                let initial: String = profile.name.chars().take(1).collect();
+                self.center(&initial, pic, 8.5, 700, self.c.text);
+            }
+        }
+        self.text(&profile.name, rect(pic.right() + 5.0, pill.y + 2.0, name_w, 14.0), 10.5, 600, self.c.dim);
+        w
+    }
     /// Draw an app or file picture, or its first letter until it arrives.
     pub fn picture(&self, i: &IconRef, r: Rect) {
         // Out of sight there is no need to load anything either.

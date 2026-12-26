@@ -1,8 +1,8 @@
 //! Everything the interface can show, and everything it can ask for.
 use ledge_compose::Bitmap;
-use ledge_core::agents::{Agent, Phase};
+use ledge_core::agents::Agent;
 use ledge_core::color::{Color, Palette};
-use ledge_core::config::{Agents, Config, Island};
+use ledge_core::config::{Config, Island};
 use ledge_core::date::Date;
 use ledge_core::edit::TextBox;
 use ledge_core::feeds::{Town, Weather};
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 pub enum What {
     Island(Island),
     Home,
+    /// The clock island opened: month, events, timer, stopwatch, world clock.
+    Calendar,
     Start,
     Code,
     /// What was copied, to choose from.
@@ -124,6 +126,10 @@ pub enum Field {
     AgentStt,
     AgentTts,
     AgentFolders,
+    /// The search box at the top of Settings.
+    SettingsSearch,
+    /// World clock cities, comma separated.
+    World,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +191,9 @@ pub enum Act {
     Focus,
     TimerPause,
     TimerStop,
+    StopwatchToggle,
+    StopwatchLap,
+    StopwatchReset,
     Tab(Tab),
     /// Copy it and put it where the user was writing.
     Paste(u64),
@@ -231,6 +240,18 @@ pub enum Act {
     Set(Change),
     Autostart(bool),
     ClaudeSetup,
+    /// Show what connecting/disconnecting a coding agent would change.
+    HookPreview(&'static str, bool),
+    /// Apply the change the preview showed.
+    HookApply(&'static str, bool),
+    HookCancel,
+    /// 9Router: look for it, consent to the model list, pick, apply, restore.
+    RouterCheck,
+    RouterConsent,
+    RouterModel(String),
+    RouterApply,
+    RouterRestore,
+    RouterCancel,
     /// Ask for a new version now.
     LookForUpdate,
     Update,
@@ -258,7 +279,21 @@ pub struct Hit {
     pub score: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
+pub struct Stopwatch {
+    pub started: Option<Instant>,
+    pub banked: Duration,
+    pub laps: Vec<Duration>,
+}
+impl Stopwatch {
+    pub fn elapsed(&self) -> Duration {
+        self.banked + self.started.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+    pub fn running(&self) -> bool {
+        self.started.is_some()
+    }
+}
+
 pub struct Timer {
     pub total: i64,
     pub ends: Instant,
@@ -413,8 +448,9 @@ pub struct State {
     pub update: Update,
     pub wallpaper: Option<Rc<Bitmap>>,
     pub wallpapers: Vec<String>,
-    pub recent: Vec<(String, String)>,
+    pub recent: Vec<(String, String, i64)>,
     pub timer: Option<Timer>,
+    pub stopwatch: Stopwatch,
 
     // The interface itself.
     pub tab: Tab,
@@ -432,7 +468,13 @@ pub struct State {
     pub wifi_ask: Option<String>,
     pub switch: Vec<isize>,
     pub monitor: isize,
-    pub claude_ready: bool,
+    /// How each coding agent stands here: not found, found, connected, or
+    /// pointing at an old Ledge and needing repair (design 5.1).
+    pub claude_detect: ledge_core::hooks::Detect,
+    pub opencode_detect: ledge_core::hooks::Detect,
+    pub antigravity_detect: ledge_core::hooks::Detect,
+    /// (tool id, connecting, diff text) waiting for the user's second click.
+    pub hook_preview: Option<(&'static str, bool, String)>,
     pub autostart: bool,
     /// The assistant conversation: (from the user, text). Memory only.
     pub chat: Vec<(bool, String)>,
@@ -442,6 +484,20 @@ pub struct State {
     /// What the assistant is doing, in plain words.
     pub agent_status: String,
     pub agent_key_saved: bool,
+    pub router: RouterUi,
+}
+
+/// The 9Router consent flow, in memory only. Nothing here runs until the
+/// user clicks: check, then consent, then pick a model, then apply.
+#[derive(Clone, Debug, Default)]
+pub struct RouterUi {
+    pub checked: bool,
+    pub busy: bool,
+    pub found: Option<ledge_platform::router::Found>,
+    pub consented: bool,
+    pub models: Vec<String>,
+    pub chosen: Option<String>,
+    pub error: String,
 }
 
 impl State {
@@ -504,6 +560,7 @@ impl State {
             wallpapers: vec![],
             recent: vec![],
             timer: None,
+            stopwatch: Stopwatch::default(),
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
@@ -517,13 +574,17 @@ impl State {
             wifi_ask: None,
             switch: vec![],
             monitor: 0,
-            claude_ready: false,
+            claude_detect: Default::default(),
+            opencode_detect: Default::default(),
+            antigravity_detect: Default::default(),
+            hook_preview: None,
             autostart: false,
             chat: vec![],
             agent_busy: false,
             agent_pending: None,
             agent_status: String::new(),
             agent_key_saved: false,
+            router: RouterUi::default(),
         }
     }
     pub fn today(&self) -> Date {
@@ -610,14 +671,14 @@ impl State {
     pub fn t3(&self) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
     }
-    /// The agents that wait for the user, or else those at work, if that is of interest.
+    /// What the pill shows: the most urgent phase present (needs approval,
+    /// question, failed, working as a count, done for 8 seconds). Hook
+    /// agents show on the consent of connecting them; T3 Code threads keep
+    /// following the Agents setting.
     pub fn busy_agents(&self) -> Vec<&Agent> {
-        let all = || self.agents.iter().flatten();
-        let waiting: Vec<_> = all().filter(|a| a.phase.waits()).collect();
-        if waiting.is_empty() && self.cfg.alerts.agents == Agents::All {
-            all().filter(|a| a.phase == Phase::Working).collect()
-        } else {
-            waiting
+        match &self.agents {
+            Some(all) => ledge_core::agents::pill_agents(all, os::util::now(), self.cfg.alerts.agents),
+            None => vec![],
         }
     }
     /// Does a program want the user?
