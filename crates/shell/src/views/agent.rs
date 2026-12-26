@@ -1,9 +1,11 @@
 //! The assistant panel: one friendly card for chat, voice and approvals.
 //! Classy glass, clear words, nothing hidden: the model, the mic state and the
 //! permission mode are always on show.
+use super::bar::doing;
 use crate::state::*;
 use crate::ui::*;
 use ledge_core::agent::{Mode, Voice};
+use ledge_core::agents::Phase;
 use ledge_core::i18n::tr;
 use ledge_core::rect;
 
@@ -58,7 +60,12 @@ pub fn draw(ui: &mut Ui) {
         (
             tr("Agents"),
             match &st.agents {
-                Some(v) if !v.is_empty() => format!("{} {}", v.len(), tr("working")),
+                Some(v) if v.iter().any(|a| a.phase.waits()) => {
+                    format!("{} {}", v.iter().filter(|a| a.phase.waits()).count(), tr("needs you"))
+                }
+                Some(v) if v.iter().any(|a| a.phase == Phase::Working) => {
+                    format!("{} {}", v.iter().filter(|a| a.phase == Phase::Working).count(), tr("working"))
+                }
                 _ => tr("None working").into(),
             },
         ),
@@ -70,6 +77,62 @@ pub fn draw(ui: &mut Ui) {
         ui.p.fill(card, 14.0, c.card);
         ui.text(title, rect(card.x + 12.0, card.y + 7.0, card.w - 24.0, 16.0), 11.0, 600, c.dim);
         ui.text(body, rect(card.x + 12.0, card.y + 26.0, card.w - 24.0, 20.0), 12.5, 600, c.text);
+    }
+    // Coding agents, grouped by project: state, how long, and a click back
+    // to the window they recorded. No recorded window is said plainly and
+    // the row does nothing, rather than guessing a window.
+    {
+        let now = ledge_platform::util::now();
+        let groups = st.agents.as_deref().map(|v| ledge_core::agents::grouped(v, now)).unwrap_or_default();
+        let total: usize = groups.iter().map(|(_, rows)| rows.len()).sum();
+        if total > 0 {
+            a.cut_top(10.0);
+            let head = a.cut_top(20.0);
+            ui.text(tr("Coding agents"), head, 12.5, 600, c.dim);
+            let mut shown = 0;
+            for (project, rows) in &groups {
+                if shown >= 4 {
+                    break;
+                }
+                let g = a.cut_top(18.0);
+                ui.text(project, rect(g.x + 2.0, g.y, g.w - 4.0, g.h), 11.5, 600, c.faint);
+                for agent in rows {
+                    if shown >= 4 {
+                        break;
+                    }
+                    shown += 1;
+                    let row = a.cut_top(40.0).inset(0.0, 2.0);
+                    ui.p.fill(row, 12.0, c.card);
+                    let phase = agent.phase_now(now);
+                    let dot = match phase {
+                        Phase::Approval | Phase::Question | Phase::Failed => c.warn,
+                        Phase::Working => c.accent,
+                        Phase::Done => c.good,
+                        Phase::Idle => c.faint,
+                    };
+                    ui.p.circle(row.x + 16.0, row.cy(), 4.5, dot);
+                    let known = agent.window != 0 && st.wins.iter().any(|w| w.hwnd == agent.window as isize);
+                    let go = if agent.source == "t3" {
+                        tr("Click to open the thread")
+                    } else if known {
+                        tr("Click to open its window")
+                    } else {
+                        tr("No window recorded")
+                    };
+                    let elapsed = if agent.since > 0 { format!(" · {}", ledge_core::date::span(now - agent.since)) } else { String::new() };
+                    let title = format!("{} · {}", agent.source_name(), agent.title);
+                    let sub = format!("{}{elapsed} · {go}", doing(phase));
+                    ui.text(&title, rect(row.x + 30.0, row.y + 3.0, row.w - 42.0, 18.0), 12.5, 600, c.text);
+                    ui.text(&sub, rect(row.x + 30.0, row.y + 20.0, row.w - 42.0, 16.0), 11.5, 400, c.dim);
+                    let act = if agent.source == "t3" || known { Act::Agent(agent.id.clone()) } else { Act::None };
+                    ui.spot(row, &format!("{title}: {sub}"), 12.0, act);
+                }
+            }
+            if total > shown {
+                let more = a.cut_top(18.0);
+                ui.text(&format!("+{} {}", total - shown, tr("more in Settings")), rect(more.x + 2.0, more.y, more.w - 4.0, more.h), 11.5, 400, c.faint);
+            }
+        }
     }
     if st.agent_pending.is_some() {
         a.cut_top(6.0);

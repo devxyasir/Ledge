@@ -3,7 +3,7 @@
 use super::home;
 use crate::state::*;
 use crate::ui::*;
-use ledge_core::clock::{city_time, parse_cities, stopwatch};
+use ledge_core::clock::{city_time, parse_cities, stopwatch, MAX_SHOWN};
 use ledge_core::date::minutes;
 use ledge_core::i18n::{capital, long_date, tr, weekday_short};
 use ledge_core::rect;
@@ -12,7 +12,8 @@ const W: f32 = 456.0;
 const PAD: f32 = 18.0;
 
 fn world_rows(st: &State) -> usize {
-    parse_cities(&st.cfg.clock.world).len()
+    // At most two extra time zones on the card, however many parse.
+    parse_cities(&st.cfg.clock.world).len().min(MAX_SHOWN)
 }
 fn notes_height(st: &State) -> f32 {
     if st.cfg.clock.notifications && st.cfg.home.notifications {
@@ -66,7 +67,7 @@ pub fn draw(ui: &mut Ui) {
             ui.text(&format!("{}: {}", tr("Laps"), laps.join("   ")), a.cut_top(24.0).inset(6.0, 4.0), 12.0, 400, c.dim);
         }
     }
-    let cities = parse_cities(&st.cfg.clock.world);
+    let cities: Vec<_> = parse_cities(&st.cfg.clock.world).into_iter().take(MAX_SHOWN).collect();
     if !cities.is_empty() {
         a.cut_top(10.0);
         ui.text(tr("World clock"), a.cut_top(26.0).inset(6.0, 0.0), 13.0, 600, c.dim);

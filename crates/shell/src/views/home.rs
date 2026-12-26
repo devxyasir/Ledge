@@ -38,11 +38,16 @@ pub fn agenda_height(st: &State) -> f32 {
     }
 }
 
+/// The other players, beside the one the big card follows.
+fn others(st: &State) -> Vec<&ledge_platform::media::Track> {
+    st.players.iter().filter(|t| st.track.as_ref().is_none_or(|c| c.app != t.app || c.nth != t.nth)).take(3).collect()
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let h = &st.cfg.home;
     let mut y = PAD + 50.0 + 12.0;
     if h.media && st.track.is_some() {
-        y += 116.0 + 10.0;
+        y += 116.0 + 10.0 + others(st).len() as f32 * 60.0;
     }
     if h.timer {
         y += 52.0 + 10.0;
@@ -81,6 +86,12 @@ pub fn draw(ui: &mut Ui) {
     if h.media && st.track.is_some() {
         media(ui, a.cut_top(116.0));
         a.cut_top(10.0);
+        // Every other player keeps its own controls here, so telling
+        // one of them does not mean switching the pill to it first.
+        for t in others(st) {
+            super::quick::player_row(ui, a.cut_top(54.0).inset(0.0, 3.0), t);
+            a.cut_top(6.0);
+        }
     }
     if h.timer {
         timer(ui, a.cut_top(52.0));
@@ -170,17 +181,17 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.right(&countdown(t.duration as i64), keys.cut_right(w), 11.5, 400, c.dim);
     }
     let m = keys.center(128.0, 32.0);
-    use ledge_platform::media::Cmd;
+    use ledge_platform::media::{Cmd, Control};
     let [p, k, n] = [0.0, 48.0, 96.0].map(|x| rect(m.x + x, m.y, 32.0, 32.0));
     if t.can_prev {
-        ui.icon_button(p, g::PREV, tr("Previous"), Act::Media(Cmd::Prev));
+        ui.icon_button(p, g::PREV, tr("Previous"), Act::Media(Cmd::For(t.app.clone(), t.nth, Control::Prev)));
     }
     ui.p.circle(k.cx(), k.cy(), 16.0, c.text);
     let ink = if c.dark { ledge_core::color::rgb(0x111114) } else { ledge_core::color::Color::WHITE };
     ui.p.icon(if t.playing { g::PAUSE } else { g::PLAY }, k, 14.0, ink);
-    ui.spot(k, if t.playing { tr("Pause") } else { tr("Play") }, 16.0, Act::Media(Cmd::Toggle));
+    ui.spot(k, if t.playing { tr("Pause") } else { tr("Play") }, 16.0, Act::Media(Cmd::For(t.app.clone(), t.nth, Control::Toggle)));
     if t.can_next {
-        ui.icon_button(n, g::NEXT, tr("Next"), Act::Media(Cmd::Next));
+        ui.icon_button(n, g::NEXT, tr("Next"), Act::Media(Cmd::For(t.app.clone(), t.nth, Control::Next)));
     }
 }
 
@@ -253,7 +264,7 @@ pub fn body(ui: &mut Ui) {
                 let sub = if matches!(i.kind, StashKind::Code { .. }) { super::clips::about(i) } else { String::new() };
                 let s = ui.spot(hit, &format!("{}: {title}", tr("Copy")), 12.0, Act::StashCopy(i.id));
                 s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
-                s.take = Some(i.id);
+                s.take = Some(Take::Stash(i.id));
                 r.cut_left(6.0);
                 super::clips::tile(ui, i, r.cut_left(34.0).center(34.0, 34.0), 9.0);
                 r.cut_left(10.0);

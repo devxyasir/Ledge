@@ -5,16 +5,14 @@ use ledge_compose::painter::Shared;
 use ledge_compose::Align;
 use ledge_core::agents::Phase;
 use ledge_core::color::{Color, Palette};
-use ledge_core::config::{Ai, Count, Detail, Island};
+use ledge_core::config::{Ai, Count, Detail, DiskShow, Island};
 use ledge_core::date::{countdown, minutes, span, Date};
 use ledge_core::feeds::Sky;
-use ledge_core::i18n::{plural, tr, weekday_short};
+use ledge_core::i18n::{bar_date, long_date, plural, tr};
 use ledge_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
-pub const SLOT: f32 = 42.0;
-const ICON: f32 = 26.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
 /// The picture of a screenshot in the pill.
@@ -73,9 +71,10 @@ pub fn draw(ui: &mut Ui, i: Island) {
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
-        s.alt = Act::Open(What::Menu(Menu::Bar));
+        // The clock's own menu; every other island gets the bar's.
+        s.alt = Act::Open(What::Menu(if i == Island::Clock { Menu::Clock } else { Menu::Bar }));
         s.detail = detail(st, i);
-        s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
+        s.take = st.shot.map(|s| Take::Stash(s.id)).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
         s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
     }
@@ -88,7 +87,7 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
-        Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}", d.letter, bytes(d.free), tr("free"))),
+        Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}, {} {}", d.letter, bytes(d.free), tr("free"), percent(d.busy), tr("busy"))),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
             let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
@@ -96,6 +95,7 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
+        Island::Clock => format!("{}, {}", long_date(Date::of(st.now)), st.clock(minutes(st.now))),
         _ => String::new(),
     }
 }
@@ -118,7 +118,8 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             }
             Pill::Agents => match st.busy_agents()[..] {
                 [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
-                _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
+                // Several at once: the panel lists them grouped by project.
+                _ => (tr("Coding agents").into(), Act::Toggle(What::Agent)),
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
@@ -133,6 +134,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Clock => Some((tr("Calendar").to_string(), Act::Toggle(What::Calendar))),
         Island::Status | Island::Apps => None,
     }
 }
@@ -250,10 +252,15 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
             };
             if let Some(w) = &st.weather {
+                // On a narrow screen the degrees go (after the date);
+                // the sky stays, and a click still says the number.
+                let words = ledge_core::layout::bar_text(ctx.w).weather;
                 chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
                     f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
-                    f.gap(5.0);
-                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
+                    if words {
+                        f.gap(5.0);
+                        f.text(&degrees(st, w.temp), 13.0, 600, c.text);
+                    }
                 });
             }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
@@ -276,19 +283,42 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
                 }
             });
-            let now = ledge_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
-            chunk(f, tr("Calendar"), now, Act::Toggle(What::Calendar), &mut |f| {
-                if st.cfg.clock.show_date {
-                    f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-                    f.gap(7.0);
-                }
-                let mut t = st.clock(minutes(st.now));
-                if st.cfg.clock.show_seconds {
-                    t = format!("{t}:{:02}", st.now.rem_euclid(60));
-                }
-                f.sized(&t, &st.clock(20 * 60), 13.5, 600, c.text);
-            });
+            // Background icons pinned to the bar stand here, in the
+            // status island. A click goes to the program, as in quick settings.
+            // On a narrow screen fewer pinned icons fit; the rest stay
+            // in quick settings rather than pushing the bar off it.
+            let room = ((ctx.w - 760.0) / 30.0).floor().clamp(0.0, 8.0) as usize;
+            for i in st.pinned_tray().into_iter().take(room) {
+                let t = &st.tray[i];
+                let tip = if t.tip.is_empty() { tr("App in the background").to_string() } else { t.tip.replace(['\r', '\n'], " ") };
+                f.add(30.0, |ui, r| {
+                    let q = r.center(28.0, 32.0);
+                    let s = ui.spot(q, &tip, 11.0, Act::Tray(i));
+                    s.alt = Act::TrayMenu(i);
+                    s.tip = Some(tip.clone());
+                    ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
+                });
+            }
             f.gap(6.0);
+            return;
+        }
+        Island::Clock => {
+            // Its own island: the time, and the date beside it in the
+            // chosen format. On a narrow screen the date goes first;
+            // the time never hides. A click opens the calendar card.
+            f.gap(15.0);
+            let mut t = st.clock(minutes(st.now));
+            if st.cfg.clock.show_seconds {
+                t = format!("{t}:{:02}", st.now.rem_euclid(60));
+            }
+            f.sized(&t, &st.clock(20 * 60), 13.5, 600, c.text);
+            if ledge_core::layout::bar_text(ctx.w).date {
+                if let Some(date) = bar_date(day, st.cfg.clock.date_format) {
+                    f.gap(7.0);
+                    f.text(&date, 13.0, 400, c.dim);
+                }
+            }
+            f.gap(15.0);
             return;
         }
         _ => {}
@@ -320,12 +350,26 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
-            let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-            gauge(f, v, g::DISK);
-            f.gap(8.0);
-            f.text(&bytes(d.free), 13.0, 600, c.text);
-            f.gap(5.0);
-            f.text(tr("free"), 12.5, 400, c.dim);
+            // The ring and the words say the same thing, whichever the
+            // setting chose: how full the disk is, with the free space
+            // beside it, or how busy it is right now.
+            match st.cfg.bar.disk_show {
+                DiskShow::Free => {
+                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
+                    gauge(f, v, g::DISK);
+                    f.gap(8.0);
+                    f.text(&bytes(d.free), 13.0, 600, c.text);
+                    f.gap(5.0);
+                    f.text(tr("free"), 12.5, 400, c.dim);
+                }
+                DiskShow::Busy => {
+                    gauge(f, d.busy, g::DISK);
+                    f.gap(8.0);
+                    f.sized(&percent(d.busy), "88%", 13.0, 600, c.text);
+                    f.gap(5.0);
+                    f.text(tr("busy"), 12.5, 400, c.dim);
+                }
+            }
         }
         Island::Network => {
             for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
@@ -421,22 +465,29 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
 
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
+    // The chosen icon size, 16-32, and the slot that follows it. The
+    // mark stands in the same row, so it takes the same size.
+    let (icon, slot) = (st.cfg.bar.icon_px(), st.cfg.bar.slot_px());
     f.gap(5.0);
-    f.add(SLOT, |ui, r| {
-        let a = r.center(36.0, 32.0);
-        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(ICON, ICON), draw: Drawn::Mark, magnify: true });
+    f.add(slot, |ui, r| {
+        let a = r.center(slot - 6.0, 32.0);
+        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
     });
-    let n = st.tasks.len().min(ctx.apps);
-    for t in &st.tasks[..n] {
-        f.add(SLOT, |ui, r| {
-            let name = st.app_name(&t.id);
+    let tasks = st.tasks_on(ctx.monitor);
+    let n = tasks.len().min(ctx.apps);
+    for t in &tasks[..n] {
+        f.add(slot, |ui, r| {
+            let name = st.app_name(&t.app);
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
-            // Browser profiles among this app's windows, each once.
+            // Browser profiles among this icon's windows, each once. With
+            // one icon per profile that is just its own profile, so the
+            // tooltip, spoken name and badge below name that person; an
+            // unknown-profile icon has none and stays plain.
             let mut profiles: Vec<&ledge_platform::browsers::WindowProfile> = vec![];
             for h in &t.windows {
                 if let Some(p) = st.wins.iter().find(|w| w.hwnd == *h).and_then(|w| w.profile.as_ref()) {
@@ -451,13 +502,16 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
                 format!("{name}{open}, {} {}", names.join(", "), tr("profile"))
             };
-            let s = ui.spot(r.center(38.0, 34.0), &spoken, 11.0, Act::App(t.id.clone()));
+            let s = ui.spot(r.center(slot - 4.0, 34.0), &spoken, 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(if profiles.is_empty() { name.clone() } else { format!("{name} · {}", profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")) });
             s.drag = Some(t.id.clone());
             s.pic = s.drag.clone();
-            let icon = rect(r.cx() - ICON / 2.0, r.cy() - ICON / 2.0 - 1.0, ICON, ICON);
-            let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
+            // Bigger icons rise a little, so the dot under them keeps
+            // its place at the foot of the island.
+            let lift = 1.0 + (icon - 26.0).max(0.0) / 2.0;
+            let icon = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - lift, icon, icon);
+            let key = st.cfg.bar.icons.get(&t.app).unwrap_or(&t.app);
             let draw = match ui.st.icon(key) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
@@ -465,9 +519,17 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
             // The profile badge: the active window's profile, else the first
             // one open. Its picture, or its first letter until it loads.
-            let badge_profile = st.wins.iter().find(|w| w.hwnd == st.active && t.windows.contains(&w.hwnd)).and_then(|w| w.profile.as_ref()).or_else(|| profiles.first().copied());
+            // The profile badge, unless the Windows & previews page
+            // switched it off. The tooltip still names the profile.
+            let badge_profile = st
+                .cfg
+                .windows
+                .profile_badge
+                .then(|| st.wins.iter().find(|w| w.hwnd == st.active && t.windows.contains(&w.hwnd)).and_then(|w| w.profile.as_ref()).or_else(|| profiles.first().copied()))
+                .flatten();
             if let Some(p) = badge_profile {
-                let badge = rect(icon.right() - 7.0, icon.bottom() - 7.0, 14.0, 14.0);
+                let side = (icon.w * 0.54).round().clamp(10.0, 18.0);
+                let badge = rect(icon.right() - side / 2.0, icon.bottom() - side / 2.0, side, side);
                 let draw = match p.picture.as_ref().and_then(|f| ui.st.icon(f)) {
                     Some(b) => Drawn::Icon(b, 1.0),
                     None => Drawn::Letter(p.name.clone()),
@@ -493,11 +555,11 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             }
         });
     }
-    if n < st.tasks.len() {
-        f.add(SLOT, |ui, r| {
-            let alert = st.tasks[n..].iter().any(|t| st.alert(t));
+    if n < tasks.len() {
+        f.add(slot, |ui, r| {
+            let alert = tasks[n..].iter().any(|t| st.alert(t));
             ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
-            ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
+            ui.spot(r.center(slot - 6.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
     }
     f.gap(5.0);
@@ -510,7 +572,8 @@ pub fn doing(p: Phase) -> &'static str {
         Phase::Approval => tr("Waiting for your permission"),
         Phase::Failed => tr("Stopped by an error"),
         Phase::Done => tr("Finished"),
-        Phase::Working | Phase::Idle => tr("At work"),
+        Phase::Working => tr("At work"),
+        Phase::Idle => tr("Idle"),
     }
 }
 pub fn greeting(st: &State) -> String {
@@ -554,21 +617,27 @@ fn pill(f: &mut Flow, st: &State) {
             let Some(a) = list.first() else { return };
             let waits = a.phase.waits();
             f.gap(11.0);
-            f.add(26.0, |ui, r| match st.t3() {
-                Some(a) => ui.picture(&IconRef::App(a.id.clone()), r.center(26.0, 26.0)),
-                None => ui.p.icon(g::CODE, r, 16.0, c.dim),
+            // T3 Code's own icon for its threads; a plain mark otherwise.
+            let t3_icon = (a.source == "t3").then(|| st.t3().map(|t| t.id.clone())).flatten();
+            f.add(26.0, |ui, r| match &t3_icon {
+                Some(id) => ui.picture(&IconRef::App(id.clone()), r.center(26.0, 26.0)),
+                None => ui.p.icon(g::CODE, r, 16.0, if waits { c.warn } else { c.dim }),
             });
             f.gap(10.0);
             let n = list.len() as u64;
-            let title = match n {
-                1 => a.title.clone(),
-                _ if waits => plural(n, "agent waits for you", "agents wait for you", ["agent czeka na Ciebie", "agenci czekają na Ciebie", "agentów czeka na Ciebie"]),
+            let title = match (n, a.phase) {
+                (1, _) => a.title.clone(),
+                (_, Phase::Approval) => plural(n, "agent needs approval", "agents need approval", ["agent potrzebuje zgody", "agenci potrzebują zgody", "agentów potrzebuje zgody"]),
+                (_, Phase::Question) => plural(n, "agent has a question", "agents have questions", ["agent ma pytanie", "agenci mają pytania", "agentów ma pytania"]),
+                (_, Phase::Failed) => plural(n, "agent failed", "agents failed", ["agent się zatrzymał", "agenci się zatrzymali", "agentów się zatrzymało"]),
+                (_, Phase::Done) => plural(n, "agent finished", "agents finished", ["agent skończył", "agenci skończyli", "agentów skończyło"]),
                 _ => plural(n, "agent at work", "agents at work", ["agent pracuje", "agenci pracują", "agentów pracuje"]),
             };
             let w = f.sh.measure(&title, 13.0, 600, None).0.ceil() + 2.0;
             f.add(w.clamp(60.0, 230.0), |ui, r| {
                 if n > 1 {
-                    return ui.text(&title, r, 13.0, 600, if waits { c.warn } else { c.text });
+                    let col = if waits || a.phase == Phase::Failed { c.warn } else { c.text };
+                    return ui.text(&title, r, 13.0, 600, col);
                 }
                 ui.text(&title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
                 ui.text(doing(a.phase), rect(r.x, 23.0, r.w, 16.0), 11.5, 400, if waits { c.warn } else { c.dim });
