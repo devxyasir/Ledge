@@ -204,6 +204,30 @@ impl App {
                             self.haul_out(n, win, px, py, r);
                         }
                     }
+                    (Slot::Sheet, Some(key)) if key == "games-resize" && far > 3.0 => {
+                        let (px, py) = (*px, *py);
+                        let (w, h) = self.st.games.win_size;
+                        self.st.games.win_size = ((w + x - px).clamp(640.0, 1400.0), (h + y - py).clamp(500.0, 1000.0));
+                        if let Grab::Press { x: gx, y: gy, .. } = &mut self.grab {
+                            *gx = x;
+                            *gy = y;
+                        }
+                        self.dirty |= topic::VIEW;
+                    }
+                    (Slot::Sheet, Some(key)) if key == "games" && far > 3.0 => {
+                        // Dragging the game window: the offset follows
+                        // the pointer from where it was pressed, and
+                        // the overlay keeps it on the screen.
+                        let (px, py) = (*px, *py);
+                        let base = self.st.games.offset;
+                        self.st.games.offset = (base.0 + x - px, base.1 + y - py);
+                        // Rebase so the next move adds only its own step.
+                        if let Grab::Press { x: gx, y: gy, .. } = &mut self.grab {
+                            *gx = x;
+                            *gy = y;
+                        }
+                        self.dirty |= topic::VIEW;
+                    }
                     _ => {}
                 }
             }
@@ -1098,6 +1122,40 @@ impl App {
             return self.cancel_preview();
         }
         let menu = self.shown.menu.is_some();
+        if self.panel() == Some(&What::Games) && !menu {
+            if k == VK_ESCAPE {
+                if (self.st.games.screen == GameScreen::TicTacToe && !self.st.games.paused && !self.st.games.round.over())
+                    || (self.st.games.screen == GameScreen::Sudoku && !self.st.games.paused && self.st.games.sudoku.as_ref().is_some_and(|g| g.state == ledge_games::SudokuState::Playing))
+                {
+                    self.game_act(GameAct::Pause);
+                } else {
+                    self.close(true);
+                }
+                return;
+            }
+            if self.st.games.screen == GameScreen::TicTacToe && (VK_1.0..=VK_9.0).contains(&k.0) {
+                self.game_act(GameAct::Cell((k.0 - VK_1.0) as usize));
+                return;
+            }
+            if self.st.games.screen == GameScreen::Sudoku && !self.st.games.paused {
+                let selected = self.st.games.sudoku_selected;
+                let (row, col) = (selected / 9, selected % 9);
+                match k {
+                    _ if (VK_1.0..=VK_9.0).contains(&k.0) => self.game_act(GameAct::SudokuDigit((k.0 - VK_1.0 + 1) as u8)),
+                    VK_LEFT => self.game_act(GameAct::SudokuCell(row * 9 + col.saturating_sub(1))),
+                    VK_RIGHT => self.game_act(GameAct::SudokuCell(row * 9 + (col + 1).min(8))),
+                    VK_UP => self.game_act(GameAct::SudokuCell(row.saturating_sub(1) * 9 + col)),
+                    VK_DOWN => self.game_act(GameAct::SudokuCell((row + 1).min(8) * 9 + col)),
+                    VK_DELETE | VK_BACK | VK_0 => self.game_act(GameAct::SudokuErase),
+                    VK_N => self.game_act(GameAct::SudokuNotes),
+                    VK_H => self.game_act(GameAct::SudokuHint),
+                    VK_U => self.game_act(GameAct::SudokuUndo),
+                    VK_Z if ctrl => self.game_act(GameAct::SudokuUndo),
+                    _ => return,
+                }
+                return;
+            }
+        }
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
