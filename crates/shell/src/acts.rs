@@ -85,6 +85,7 @@ impl App {
                 }
             }
             Act::Close => self.close(true),
+            Act::Game(act) => self.game_act(act),
 
             Act::App(id) => self.app(&id),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
@@ -478,19 +479,114 @@ impl App {
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
                 self.dirty |= topic::NET;
             }
-            Act::Connect(ssid, ask) => {
-                if ask {
-                    self.st.drafts.insert(Field::WifiPassword, TextBox::default());
-                    self.st.wifi_ask = Some(ssid);
-                    self.set_field(Some(Field::WifiPassword));
-                    self.dirty |= topic::VIEW;
+            Act::WifiOpen(ssid) => {
+                if self.st.wifi_ask.as_deref() == Some(&ssid) {
+                    self.forget_password();
                 } else {
-                    self.st.wifi_ask = None;
-                    let _ = self.to.net.send(net::Cmd::Connect(ssid, None));
+                    self.st.drafts.insert(Field::WifiPassword, TextBox::default());
+                    self.st.wifi_show_password = false;
+                    self.st.wifi_properties = false;
+                    self.st.wifi_error = None;
+                    if let Some(w) = self.st.net.networks.iter().find(|w| w.ssid == ssid) {
+                        self.st.wifi_auto = if w.known { w.auto } else { true };
+                    }
+                    self.st.wifi_ask = Some(ssid);
                 }
+                self.dirty |= topic::VIEW;
+            }
+            Act::WifiConnect(ssid) => {
+                let w = self.st.net.networks.iter().find(|w| w.ssid == ssid).cloned();
+                match w {
+                    Some(w) if w.needs_password() => {
+                        let password = self.st.draft(Field::WifiPassword).to_string();
+                        match ledge_core::wifi::check_password(&password, w.security) {
+                            Ok(()) => {
+                                self.st.wifi_error = None;
+                                let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(password), self.st.wifi_auto));
+                                self.st.drafts.remove(&Field::WifiPassword);
+                                self.st.wifi_show_password = false;
+                                self.set_field(None);
+                            }
+                            Err(key) => {
+                                self.st.wifi_error = Some(key.into());
+                                self.set_field(Some(Field::WifiPassword));
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        self.st.wifi_error = None;
+                        let _ = self.to.net.send(net::Cmd::Connect(ssid, None, self.st.wifi_auto));
+                    }
+                    None => self.st.wifi_error = Some("That network is no longer there".into()),
+                }
+                self.dirty |= topic::VIEW | topic::NET;
+            }
+            Act::WifiAuto(on) => {
+                self.st.wifi_auto = on;
+                self.dirty |= topic::VIEW;
+            }
+            Act::WifiShowPassword => {
+                self.st.wifi_show_password = !self.st.wifi_show_password;
+                self.dirty |= topic::VIEW;
+            }
+            Act::WifiProperties(ssid) => {
+                self.st.wifi_ask = Some(ssid);
+                self.st.wifi_properties = true;
+                self.open(What::Quick(Quick::Wifi), Some(at.monitor), None);
+                self.dirty |= topic::VIEW;
+            }
+            Act::WifiForget(ssid) => {
+                if let Some(w) = self.st.net.networks.iter().find(|w| w.ssid == ssid) {
+                    if w.can_forget() {
+                        let _ = self.to.net.send(net::Cmd::Forget(w.profile.clone()));
+                        self.say(tr("Network forgotten"), &ssid);
+                    }
+                }
+                self.forget_password();
+                self.dirty |= topic::VIEW | topic::NET;
+            }
+            Act::WifiRefresh => {
+                let _ = self.to.net.send(net::Cmd::Scan);
+                self.dirty |= topic::NET;
+            }
+            Act::BtOpen(id) => {
+                self.st.bt_open = if self.st.bt_open.as_deref() == Some(&id) { None } else { Some(id) };
+                self.dirty |= topic::VIEW;
+            }
+            Act::BtPair(id) => {
+                let _ = self.to.net.send(net::Cmd::BtPair(id));
+                self.dirty |= topic::NET;
+            }
+            Act::BtConnect(id) => {
+                let le = self.st.net.devices.iter().find(|d| d.id == id).is_some_and(|d| d.le);
+                let _ = self.to.net.send(net::Cmd::BtConnect(id, le));
+                self.dirty |= topic::NET;
+            }
+            Act::BtRemove(id) => {
+                let _ = self.to.net.send(net::Cmd::BtRemove(id));
+                self.st.bt_open = None;
+                self.dirty |= topic::VIEW | topic::NET;
+            }
+            Act::Airplane => {
+                // No single airplane radio in the public API: both radios
+                // go off together, and back on together.
+                self.st.airplane = !self.st.airplane;
+                let on = !self.st.airplane;
+                self.st.net.wifi = Some(on);
+                self.st.net.bluetooth = Some(on);
+                let _ = self.to.net.send(net::Cmd::WifiPower(on));
+                let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
+                self.dirty |= topic::NET | topic::VIEW;
+            }
+            Act::Hotspot => {
+                let on = self.st.net.hotspot != Some(true);
+                self.st.net.hotspot = Some(on);
+                let _ = self.to.net.send(net::Cmd::Hotspot(on));
+                self.dirty |= topic::NET | topic::VIEW;
             }
             Act::Disconnect => {
                 let _ = self.to.net.send(net::Cmd::Disconnect);
+                self.dirty |= topic::NET;
             }
             Act::Output(id) => {
                 self.st.sound.device.clone_from(&id);
@@ -1027,11 +1123,14 @@ impl App {
                 }
             }
             Field::WifiPassword => {
-                if let Some(ssid) = self.st.wifi_ask.take() {
-                    let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(self.st.draft(f).to_string())));
+                if let Some(ssid) = self.st.wifi_ask.clone() {
+                    // Enter in the password field is the Connect button.
+                    self.act(Act::WifiConnect(ssid), At { monitor: 0, slot: crate::overlay::Slot::Sheet, from: Rect::default(), x: 0.0, y: 0.0 });
                 }
-                clear(self);
-                self.set_field(None);
+                if self.st.wifi_error.is_none() {
+                    clear(self);
+                    self.set_field(None);
+                }
                 self.dirty |= topic::VIEW;
             }
             Field::Town => {
