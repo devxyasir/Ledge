@@ -94,6 +94,9 @@ pub enum Tick {
     /// clicks; cut winter snow, bend spring grass, scatter autumn
     /// leaves. Only while such a season runs; sleeps otherwise.
     SnowTrail,
+    /// The computer's move in a game, and its pop animation. Only
+    /// scheduled while the game hub is open and something moves.
+    Game,
 }
 
 /// Change stamps for the two agent sources: T3 Code's database and the
@@ -630,6 +633,7 @@ impl App {
             }
             Tick::Seasons => self.sync_seasons(true),
             Tick::SnowTrail => self.snow_trail(),
+            Tick::Game => self.game_tick(),
             Tick::Cover => taskbar::cover(),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
@@ -946,6 +950,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
+        self.games_auto_pause();
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -2092,6 +2097,7 @@ impl App {
                     _ => {}
                 }
             }
+            What::Games => self.games_load(),
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => {
@@ -2140,6 +2146,10 @@ impl App {
         self.clear_tray_menu();
         self.close_menu();
         self.shown.tip = None;
+        if self.panel() == Some(&What::Games) {
+            self.games_save();
+            self.st.games.thinking = false;
+        }
         let Some(p) = self.shown.panel.take() else { return };
         self.commit_field();
         self.set_field(None);
@@ -2161,6 +2171,8 @@ impl App {
     }
     pub fn forget_password(&mut self) {
         self.st.wifi_ask = None;
+        self.st.wifi_show_password = false;
+        self.st.wifi_properties = false;
         self.st.drafts.remove(&Field::WifiPassword);
     }
     pub fn close_menu(&mut self) {
