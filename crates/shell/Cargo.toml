@@ -16,6 +16,7 @@ ledge-core.workspace = true
 ledge-motion.workspace = true
 ledge-compose.workspace = true
 ledge-platform.workspace = true
+ledge-games.workspace = true
 serde_json.workspace = true
 windows.workspace = true
 windows-core.workspace = true

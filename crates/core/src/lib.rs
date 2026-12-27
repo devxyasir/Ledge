@@ -1,6 +1,7 @@
 //! Everything the shell decides without asking Windows. All of it is unit-tested.
 pub mod agent;
 pub mod agents;
+pub mod bluetooth;
 pub mod calc;
 pub mod clock;
 pub mod codes;
@@ -37,6 +38,7 @@ pub mod tray_menu;
 pub mod tray_pins;
 pub mod usage;
 pub mod voice;
+pub mod wifi;
 
 pub use ledge_shapes::{color, geom, rect, Rect};
 
