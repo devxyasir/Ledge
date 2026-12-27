@@ -8,7 +8,7 @@ Ledge stands in for the taskbar, the Start menu, Alt+Tab and the quick settings.
 written in Rust and drawn by the same compositor Windows itself uses. There is no browser engine inside it, no
 background service and no account to make.
 
-> **State: early.** Ledge is a young fork and has been used on very few computers so far. `ledge.exe --try`
+> **State: early.** Ledge is new and has been used on very few computers so far. `ledge.exe --try`
 > starts it next to the normal taskbar and changes nothing, which is the safe way to look at it first.
 
 ## What it does

@@ -1,6 +1,6 @@
 # Ledge: Engineering Design
 **Scope:** overview, permissioned agent, time and date section, usability, accessibility, reliability, window previews and browser profiles, settings, floating clipboard, glass and motion polish, coding-agent hub, optional 9Router, recents, security, performance
-**Base:** the original upstream project (Rust, Windows 11, GPL-3.0-only) · **Date:** 26 Dec 2026 · **Status:** Implemented in Ledge 0.6.0 except where noted; live Windows testing by the owner
+**Base:** Ledge (Rust, Windows 11, GPL-3.0-only) · **Date:** 26 Dec 2026 · **Status:** Implemented in Ledge 0.6.0 except where noted; live Windows testing by the owner
 
 ---
 
@@ -16,7 +16,7 @@
 7. Window previews and Settings that are clear and quick to use.
 
 **Non-goals (v1)**
-- An assistant built into the shell process. Ledge Agent (section 7) is a separate, optional program, for a fork; upstream leaves an assistant out until after 1.0.
+- An assistant that runs outside Ledge policy control. The Ledge assistant (section 7) is optional and every tool call passes the policy engine.
 - Approving or denying Claude Code, OpenCode or Antigravity actions from the pill.
 - Installing agents or 9Router for the user, or signing in to any provider.
 - Routing Antigravity through 9Router.
@@ -297,16 +297,13 @@ One place to see what is happening. Opens from the pill or a hotkey.
 
 Empty blocks are hidden. It reads existing state and starts no new polling.
 
-### 7.2 Can openSkydive be merged?
-**Connect it, do not merge the source.** [openSkydive](https://github.com/ThinkFlowLab/openSkydive) is a Tauri app with a Python bridge and its own computer-use driver, under Apache-2.0, still alpha. Copying it in would end Ledge's single small native program. Apache-2.0 code may be used inside GPL-3.0 with its notices kept, but there is no need.
+### 7.2 Screen agent: our own implementation
+**Build it in Ledge, depend on no outside agent tool.** The screen agent is Ledge code: screenshot capture in memory only, a vision-capable model when the chosen provider supports images, a live plan shown to the user (seeing, thinking, acting, done), and typed tools only through the policy engine in 7.3 to 7.6. There is no raw mouse or keyboard control, no injected input, and delete, send, pay and install stay denied or ask, exactly as the tool table says.
 
-It already has an MCP server (`openskydive --mcp`, stdio) with `run_task`, `set_mode`, `task_status`, `stop` (hand off) and `begin`, `observe`, `act`, `finish` (drive). Ledge Agent is an MCP client and uses **hand off** only. `act` takes Python code, so v1 does not expose it.
-
-- The user installs openSkydive and turns on MCP in its privacy settings. Ledge detects it, nothing more.
-- Its own overlay, Allow/Skip, mouse pause and `Esc Esc` stay.
-- The mode named in `run_task` is not limited by its `set_mode` protection. So Ledge takes the mode only from the user's setting, **never from model output**.
-- In Ask mode, Ledge asks before every `run_task`. Keep openSkydive's "Ask before" options on. Its per-step checks are its own, so for this tool "every command asks" means every task, not every click.
-- Disconnecting ends the running task.
+- The user turns the screen agent on in Settings and can stop it at any time with the Stop button or `Esc Esc`.
+- In Ask mode, Ledge asks before every changing tool call. Approval cards ignore injected input while a task runs.
+- The step limit, narration and audit log are Ledge settings. Screenshots are never written to disk.
+- If the provider cannot see images, the agent says so and works from window titles and text only.
 
 ### 7.3 Parts
 ```mermaid
@@ -318,7 +315,7 @@ flowchart LR
   P -->|ask| S[Ledge shell: approval card]
   S -->|yes| T
   P -->|deny| L[Log]
-  T --> O[openSkydive over MCP]
+  T --> O[Screen agent: capture and typed tools]
 ```
 `core/src/policy.rs` is pure and tested: `decide(tool, args, mode, grants) -> Allow | Ask | Deny`. The model proposes; only policy and the user decide. Tasks start only from the user. There are no schedules or background triggers.
 
@@ -331,7 +328,7 @@ flowchart LR
 | read a file or the clipboard | private |
 | write or move a file (approved folders only) | change |
 | `run_command`: program plus argument list, no shell string | change |
-| desktop task through openSkydive | change |
+| desktop task through the screen agent | change |
 
 Each tool has its own switch, off until enabled, except read and low ones. Unknown tools are denied.
 
@@ -349,7 +346,7 @@ Approval buttons: **Allow once**, **Allow this exact command for this session**,
 
 ### 7.6 Safety
 - Text from web pages, files, screen and clipboard is data, never an instruction. After reading such content, changing tools ask again, even in Full.
-- An agent that controls the mouse could click its own Allow. Approval cards ignore injected input and UI Automation invoke while a desktop task runs, and openSkydive is paused while one is open. This must be tested.
+- An agent that controls the mouse could click its own Allow. Approval cards ignore injected input and UI Automation invoke while a desktop task runs, and the screen agent is paused while one is open. This must be tested.
 - Accessibility tools also use those inputs. Offer Windows Hello as a second way to approve.
 - The agent cannot change its mode, grants, policy file or log.
 - Global stop: `Esc Esc` and a Stop button, which also kills child processes (Windows Job Object).
@@ -361,7 +358,7 @@ Approval buttons: **Allow once**, **Allow this exact command for this session**,
 2. Policy engine and tests, no model yet.
 3. Read and low-risk tools, Ask mode.
 4. File and command tools, then Full mode.
-5. openSkydive connection.
+5. Screen agent (7.2).
 6. Optional: `ledge-agent --mcp`, so Claude Code and OpenCode use the same tools under the same policy.
 
 ## 8. Recents
@@ -387,7 +384,7 @@ Approval buttons: **Allow once**, **Allow this exact command for this session**,
 
 Any process running as the same user can write event files. So events are untrusted and can never trigger an action by themselves.
 
-The update check compares a SHA-256 from GitHub but releases are not signed (upstream says so). Signing is a good separate task.
+The update check compares a SHA-256 from GitHub. Release signing is covered in `docs/SIGNING.md`; until the owner adds the signing key, releases are unsigned and the SHA-256 check is the guard.
 
 ## 10. Performance budgets (targets, to be measured)
 | Metric | Target |
@@ -399,7 +396,7 @@ The update check compares a SHA-256 from GitHub but releases are not signed (ups
 | Extra idle CPU | 0 (folder watch, no polling) |
 | Animation | screen refresh rate, by compositor |
 
-Upstream's README baseline: 25 MB private memory on one 1080p screen, 0.4–0.9 % of one core at rest. Measure before and after.
+Baseline to beat: 25 MB private memory on one 1080p screen, 0.4–0.9 % of one core at rest. Measure before and after.
 
 ## 11. Testing
 - `core`: parser fixtures for each tool, bad input, state changes, config merge/remove round trips (comments and unknown keys must survive or the file is left alone).
@@ -448,15 +445,15 @@ No plan can promise zero bugs. These gates are how they get caught before releas
 | 14 | Overview panel (7.1) | states match reality |
 | 15 | Policy engine and Ask mode (7.3 to 7.5) | nothing runs without approval in tests |
 | 16 | Full mode and safety tests (7.6) | injected clicks cannot approve |
-| 17 | openSkydive connection (7.2) | run, status, stop work |
+| 17 | Screen agent (7.2) | see, plan, act, stop work |
 
 Accessibility and usability rules (4.9, 4.10) apply to every PR, not a later one.
 
-Keep PRs small. Discuss PR 3, 5 and 6 onwards with the maintainer in an issue first. A distributed fork must stay GPL-3.0.
+Keep changes small and reviewed. Ledge is GPL-3.0; distributed copies must stay GPL-3.0 with source available.
 
 ## 13. Open questions
-1. Upstream contribution or your own fork?
-2. Is 9Router wanted upstream? It could stay fork-only.
+1. Which features ship on by default, and which stay opt-in?
+2. Is 9Router on by default? It stays opt-in until consent flows are proven.
 3. Do you need WSL agents in v1?
 
 ## 14. Sources to recheck while building
@@ -464,5 +461,4 @@ Keep PRs small. Discuss PR 3, 5 and 6 onwards with the maintainer in an issue fi
 - OpenCode plugins: https://opencode.ai/en/docs/plugins
 - Antigravity hooks (third-party summary): https://github.com/Ar9av/agent-manual/tree/main/tools/google-antigravity
 - 9Router: https://github.com/decolua/9router
-- openSkydive MCP: https://github.com/ThinkFlowLab/openSkydive/blob/main/docs/mcp.md
 - 9Router advisories: https://github.com/advisories/GHSA-7f4f-856q-69wc , https://advisories.gitlab.com/npm/9router/CVE-2026-46339/
