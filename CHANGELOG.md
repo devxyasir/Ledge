@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.13.0
+
+### New
+
+- Runner game with our fox, day and night, high score.
+- Bubble Shooter with 20 levels, wall bounce aim, swap, 3 stars and lives.
+
 ## 0.12.0
 
 ### New
