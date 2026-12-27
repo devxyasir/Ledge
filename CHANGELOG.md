@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.11.1
+
+### Changed
+
+- Seasons optimized for CPU and memory with the same art: fewer wakeups and repaints, wind on layers, particle counts by logical area, capped paint scale, reused debris.
+
 ## 0.11.0
 
 ### Changed

@@ -598,7 +598,7 @@ pub struct State {
     pub season_growth: f32,
     /// Snow the cursor has cut from island caps, per screen and
     /// island: the field the cap drawing reads its gaps from.
-    pub cap_snow: Vec<(isize, String, ledge_core::seasons::SnowField)>,
+    pub cap_snow: Vec<(isize, u8, ledge_core::seasons::SnowField)>,
     pub towns: Vec<Town>,
     pub events: Vec<Event>,
     pub own: Vec<OwnEvent>,
