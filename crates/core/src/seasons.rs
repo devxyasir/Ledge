@@ -103,7 +103,7 @@ impl Quality {
     /// Painted sprite variations shared by the pool.
     pub fn sprite_variants(self) -> usize {
         match self {
-            Quality::Full => 12,
+            Quality::Full => 8,
             Quality::Lite => 4,
         }
     }
@@ -340,6 +340,51 @@ pub fn counts_for_quality(intensity: Intensity, quality: Quality, w: i32, h: i32
     full.map(|n| ((n as f32 * quality.share()).round() as usize).max(3))
 }
 
+/// Counts for a screen of physical `w`x`h` at `scale`: the pool is
+/// sized by the logical area the eye sees, so a 200% screen does not
+/// carry 60% more particles than the same screen at 100%.
+pub fn counts_at(intensity: Intensity, quality: Quality, w: i32, h: i32, scale: f32) -> [usize; LAYERS] {
+    let k = if scale.is_finite() && scale > 0.25 { scale } else { 1.0 };
+    counts_for_quality(intensity, quality, (w as f32 / k) as i32, (h as f32 / k) as i32)
+}
+
+/// Cursor-touch wakeup budget: far from the corners the pointer is
+/// only watched for arrival, near them it is followed gently, and
+/// while snow settles or grass springs back it is followed closest.
+/// Far wakeups drop from about 7 a second to about 3.
+pub fn touch_interval_ms(busy: bool, near: bool) -> u64 {
+    if busy {
+        50
+    } else if near {
+        70
+    } else {
+        320
+    }
+}
+
+/// Repaint budgets: a cut or refilling drift repaints at most this
+/// often (the field itself still moves every tick, and the final
+/// whole state always paints), island caps likewise, and a grass or
+/// leaf segment does not restart its bend animation more often.
+pub const DRIFT_REPAINT_MS: u64 = 90;
+pub const CAP_REPAINT_MS: u64 = 120;
+pub const TOUCH_RESTART_MS: u64 = 180;
+
+/// Decorative surfaces are soft art: painting them past this scale
+/// buys no visible sharpness and costs memory with the square of
+/// the scale. Full keeps 1.5x, Lite paints at 1x and stretches.
+pub fn paint_scale(scale: f32, quality: Quality) -> f32 {
+    let cap = match quality {
+        Quality::Full => 1.5,
+        Quality::Lite => 1.0,
+    };
+    if scale.is_finite() && scale > 0.0 {
+        scale.min(cap)
+    } else {
+        1.0
+    }
+}
+
 pub fn total(counts: [usize; LAYERS]) -> usize {
     counts.iter().sum()
 }
@@ -436,10 +481,25 @@ pub fn decide(c: &Conditions) -> RunState {
 /// of our own objects, not a measurement; the compositor's own
 /// bookkeeping on the graphics card is not ours to count from here.
 pub fn estimated_memory(particles_per_screen: usize, screens: usize) -> usize {
-    const PER_PARTICLE: usize = 1536;
-    const PER_SCREEN_STILL: usize = 512 * 1024;
-    const SHARED_SPRITES: usize = 64 * 1024;
-    screens * (particles_per_screen.min(POOL_CAP) * PER_PARTICLE + PER_SCREEN_STILL) + SHARED_SPRITES
+    estimated_bytes(None, Quality::Full, 1.0, particles_per_screen, screens)
+}
+
+/// Estimated own memory: particle visuals and their animations, plus
+/// the painted surfaces at the capped paint scale (two corners, the
+/// spring/autumn segments over them, summer's sun and orbs, the
+/// shared sprite variants), four bytes a pixel. An estimate of our
+/// objects, not a measurement of the compositor.
+pub fn estimated_bytes(season: Option<Season>, quality: Quality, scale: f32, particles_per_screen: usize, screens: usize) -> usize {
+    let ps = paint_scale(scale, quality) as f64;
+    let px = |w: f64, h: f64| (w * h * ps * ps * 4.0) as usize;
+    let mut still = px(460.0, 170.0) * 2 + quality.sprite_variants() * px(36.0, 36.0);
+    match season {
+        Some(Season::Spring | Season::Autumn) => still += px(460.0 + 6.0 * 16.0, 170.0) * 2,
+        Some(Season::Summer) => still += px(680.0, 680.0) + px(560.0, 420.0),
+        Some(Season::Winter) => still += px(150.0, 196.0),
+        None => {}
+    }
+    screens.max(1) * (particles_per_screen.min(POOL_CAP) * 1024 + still)
 }
 
 // ---------------------------------------------------------------------
@@ -1201,7 +1261,7 @@ pub struct VisualCost {
 
 pub fn visual_cost(intensity: Intensity, quality: Quality, w: i32, h: i32, screens: usize) -> VisualCost {
     let particles = total(counts_for_quality(intensity, quality, w, h));
-    VisualCost { particles, sprite_variants: quality.sprite_variants(), still_surfaces: screens * 6, estimated_bytes: estimated_memory(particles, screens.max(1)) }
+    VisualCost { particles, sprite_variants: quality.sprite_variants(), still_surfaces: screens * 6, estimated_bytes: estimated_bytes(None, quality, 1.0, particles, screens.max(1)) }
 }
 
 #[cfg(test)]
@@ -1413,7 +1473,7 @@ mod tests {
             assert!((0.0..360.0).contains(&look.angle_deg));
             variants.insert(look.variant);
         }
-        assert!(variants.len() >= 10, "variants used: {}", variants.len());
+        assert!(variants.len() >= 7, "variants used: {}", variants.len());
         assert!(flake_look(5, Quality::Lite).variant < Quality::Lite.sprite_variants());
     }
 
@@ -1508,6 +1568,28 @@ mod tests {
         assert!(lite.particles < full.particles / 2 + 4);
         assert!(lite.estimated_bytes < full.estimated_bytes);
         assert!(full.estimated_bytes < 60 * 1024 * 1024, "inside the memory budget");
+    }
+    #[test]
+    fn wakeup_and_paint_budgets_hold() {
+        // Far from the corners: at most about three wakeups a second.
+        assert!(60_000 / touch_interval_ms(false, false) <= 200);
+        assert!(touch_interval_ms(true, true) < touch_interval_ms(false, true));
+        assert!(touch_interval_ms(false, true) < touch_interval_ms(false, false));
+        // Repaints are coalesced, never per tick.
+        let budgets = [DRIFT_REPAINT_MS, CAP_REPAINT_MS, TOUCH_RESTART_MS];
+        assert!(budgets.iter().all(|ms| *ms >= 80));
+        // The same logical screen carries the same pool at any DPI.
+        assert_eq!(counts_at(Intensity::Medium, Quality::Full, 3840, 2160, 2.0), counts_at(Intensity::Medium, Quality::Full, 1920, 1080, 1.0));
+        assert_eq!(total(counts_at(Intensity::Medium, Quality::Full, 3840, 2160, 2.0)), 104);
+        // Decorative paint scale is capped; Lite is cheaper at 200%.
+        assert_eq!(paint_scale(2.0, Quality::Full), 1.5);
+        assert_eq!(paint_scale(2.0, Quality::Lite), 1.0);
+        assert_eq!(paint_scale(1.0, Quality::Full), 1.0);
+        let full = estimated_bytes(Some(Season::Summer), Quality::Full, 2.0, 104, 1);
+        let lite = estimated_bytes(Some(Season::Summer), Quality::Lite, 2.0, 47, 1);
+        assert!(lite < full / 2, "lite {lite} full {full}");
+        assert!(full < 60 * 1024 * 1024);
+        assert!(Quality::Full.sprite_variants() <= 8);
     }
     #[test]
     fn snow_light_glows_blue_in_hollows_and_warms_on_crests() {
