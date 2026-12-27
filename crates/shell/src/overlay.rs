@@ -8,7 +8,7 @@ use crate::views;
 use crate::win;
 use ledge_compose::parts::{Frame, Lens};
 use ledge_compose::play::{Away, Carrier, Held, Touch};
-use ledge_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
+use ledge_compose::{scrim, Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
 use ledge_core::config::{Edge, Island};
 use ledge_core::{rect, Rect};
 use ledge_motion::Motion;
@@ -56,7 +56,7 @@ pub fn grows_from(w: &What) -> Option<Island> {
     }
 }
 pub fn in_the_middle(w: &What) -> bool {
-    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
+    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher | What::Games)
 }
 
 /// How much of the bar a screen shows.
@@ -165,6 +165,8 @@ pub struct Overlay {
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
     sheet: Option<Surface>,
+    /// Blur-and-dim behind the game window; present only while it is open.
+    games_scrim: Option<ContainerVisual>,
     menu: Option<Surface>,
     tip: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
@@ -242,6 +244,7 @@ impl Overlay {
             carriers: vec![],
             pop: None,
             sheet: None,
+            games_scrim: None,
             menu: None,
             tip: None,
             cargo: None,
@@ -433,6 +436,13 @@ impl Overlay {
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
+                What::Games => {
+                    // The game window stands in the middle, where the
+                    // user dragged it to, and never off the screen.
+                    let r = layout::middle(cx.ctx, s);
+                    let (ox, oy) = if st.games.fullscreen { (0.0, 0.0) } else { st.games.offset };
+                    rect((r.x + ox).clamp(4.0, (cx.ctx.w - s.0 - 4.0).max(4.0)), (r.y + oy).clamp(4.0, (cx.ctx.h - s.1 - 4.0).max(4.0)), s.0, s.1)
+                }
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 // Beside the bar, over the island it belongs to, with a
                 // gap between panel and island. The island stays put.
@@ -446,6 +456,28 @@ impl Overlay {
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
         };
+        // The game window blurs and dims the desktop behind it.
+        // The scrim is visual only: the mask still decides input, so
+        // everything outside the window stays usable, and closing
+        // the game removes the blur with the visual.
+        let games_open = panel.as_ref().is_some_and(|p| p.what == What::Games);
+        match (games_open, self.games_scrim.is_some()) {
+            (true, false) => {
+                let blur = !matches!(self.style.backdrop, Backdrop::Solid) && st.look.transparency;
+                if let Ok(v) = scrim(&self.gfx, size.0, size.1, st.pal.dark, blur, motion.reduced) {
+                    let _ = self.panels.Children().and_then(|kids| kids.InsertAtBottom(&v));
+                    self.games_scrim = Some(v);
+                }
+            }
+            (false, true) => {
+                if let Some(v) = self.games_scrim.take() {
+                    if let Ok(kids) = self.panels.Children() {
+                        let _ = kids.Remove(&v);
+                    }
+                }
+            }
+            _ => {}
+        }
         let slots = [(&mut self.pop, floating(&panel, false), edge), (&mut self.sheet, floating(&panel, true), (0.5, 0.5)), (&mut self.menu, menu, (0.0, 0.0)), (&mut self.tip, tip, edge)];
         for (slot, want, anchor) in slots {
             match (slot.as_mut(), want) {
