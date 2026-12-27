@@ -118,7 +118,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
                 + sliders * 48.0
                 + media_height(st)
                 + apps_height(st)
-                + 2.0 * 66.0
+                + 3.0 * 66.0
                 + 8.0
                 + 12.0
                 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 + if st.tray_pin_mode { 22.0 } else { 0.0 } } else { 0.0 }
@@ -179,13 +179,16 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
 }
 
-fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act) {
+fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act, alt: Option<Act>) {
     let c = ui.c;
     let lit = on == Some(true);
     ui.p.fill(r, 15.0, if lit { c.accent } else { c.card });
     ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
     ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
     let s = ui.spot(r, label, 15.0, act);
+    if let Some(alt) = alt {
+        s.alt = alt;
+    }
     if let Some(v) = on {
         s.role = Role::Toggle(v);
     }
@@ -269,24 +272,35 @@ fn main(ui: &mut Ui, mut a: Rect) {
     }
 
     let focus = st.timer.as_ref().is_some_and(|t| t.focus);
-    let tiles: [(char, &str, Option<bool>, Act); 8] = [
-        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
-        (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
-        (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
-            let dark = c.dark;
-            Act::Set(Rc::new(move |c| c.look.theme = if dark { ledge_core::config::Theme::Light } else { ledge_core::config::Theme::Dark }))
-        }),
-        (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
-        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
-        (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
-        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+    type Tile = (char, &'static str, Option<bool>, Act, Option<Act>);
+    let tiles: [Tile; 12] = [
+        (g::PLANE, tr("Airplane"), Some(st.airplane), Act::Airplane, Some(Act::Url("ms-settings:network-airplanemode".into()))),
+        (g::HOTSPOT, tr("Hotspot"), st.net.hotspot, Act::Hotspot, Some(Act::Url("ms-settings:network-mobilehotspot".into()))),
+        (g::VPN, tr("VPN"), None, Act::Url("ms-settings:network-vpn".into()), None),
+        (g::PROJECT, tr("Project"), None, Act::Url("ms-settings:display".into()), None),
+        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true)), Some(Act::Open(What::Settings(Page::Alerts)))),
+        (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }, Some(Act::Open(What::Settings(Page::Home)))),
+        (
+            g::BRUSH,
+            if c.dark { tr("Dark") } else { tr("Light") },
+            Some(c.dark),
+            {
+                let dark = c.dark;
+                Act::Set(Rc::new(move |c| c.look.theme = if dark { ledge_core::config::Theme::Light } else { ledge_core::config::Theme::Dark }))
+            },
+            Some(Act::Open(What::Settings(Page::Look))),
+        ),
+        (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into()), None),
+        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker, None),
+        (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into()), None),
+        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into()), None),
+        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into()), None),
     ];
     let mut it = tiles.into_iter();
-    for _ in 0..2 {
+    for _ in 0..3 {
         for r in a.cut_top(66.0).columns(4, 8.0) {
-            if let Some((gl, l, on, act)) = it.next() {
-                small(ui, r, gl, l, on, act);
+            if let Some((gl, l, on, act, alt)) = it.next() {
+                small(ui, r, gl, l, on, act, alt);
             }
         }
         a.cut_top(8.0);
@@ -350,8 +364,9 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.wifi.unwrap_or(false);
     head(ui, &mut a, "Wi-Fi", st.net.wifi.map(|on| (on, Act::Wifi(!on))));
-    let foot = a.cut_bottom(36.0);
-    ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
+    let foot = a.cut_bottom(36.0).columns(2, 8.0);
+    ui.button(foot[0], Some(g::RESTART), tr("Refresh"), Kind::Normal, Act::WifiRefresh);
+    ui.button(foot[1], None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
     a.cut_bottom(10.0);
     if !on {
         ui.empty(a, g::WIFI[0], tr("Wi-Fi is off"), "");
@@ -361,8 +376,121 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     } else if st.net.networks.is_empty() {
         ui.empty(a, g::WIFI[4], tr("Looking for networks…"), "");
     } else {
-        let ask = st.wifi_ask.is_some() as u8 as f32 * 46.0;
-        ui.out.body = Some((a, st.net.networks.len() as f32 * 48.0 + ask));
+        let detail = st
+            .net
+            .networks
+            .iter()
+            .find(|w| st.wifi_ask.as_deref() == Some(&w.ssid))
+            .map_or(0.0, |w| ledge_core::wifi::detail_height(w.needs_password(), st.wifi_properties, wifi_error(st, w).is_some()));
+        ui.out.body = Some((a, st.net.networks.len() as f32 * 48.0 + detail));
+    }
+}
+
+/// The error line for one network: a local check first, then the last
+/// failure Windows reported for it.
+fn wifi_error<'a>(st: &'a State, w: &ledge_platform::net::Wifi) -> Option<&'a str> {
+    if st.wifi_ask.as_deref() == Some(&w.ssid) {
+        if let Some(e) = &st.wifi_error {
+            return Some(e);
+        }
+    }
+    if st.net.failed.as_deref() == Some(&w.ssid) {
+        return st.net.error.as_deref().or(Some("Could not connect"));
+    }
+    None
+}
+
+/// Error keys travel as strings; only known ones are shown, translated.
+fn tr_key(e: &str) -> &'static str {
+    match e {
+        "The password is at least 8 characters" => tr("The password is at least 8 characters"),
+        "The password is at most 63 characters" => tr("The password is at most 63 characters"),
+        "WEP keys are 5 or 13 characters" => tr("WEP keys are 5 or 13 characters"),
+        "That network is no longer there" => tr("That network is no longer there"),
+        "Windows did not allow it. Location access may be off" => tr("Windows did not allow it. Location access may be off"),
+        "Windows refused these network details" => tr("Windows refused these network details"),
+        "Could not connect. Try again, or use Network settings" => tr("Could not connect. Try again, or use Network settings"),
+        "Pairing did not finish. Put the device in pairing mode and try again" => tr("Pairing did not finish. Put the device in pairing mode and try again"),
+        "Could not connect. Make sure the device is on and nearby" => tr("Could not connect. Make sure the device is on and nearby"),
+        "Windows did not remove the device" => tr("Windows did not remove the device"),
+        _ => tr("Could not connect. Check the password and try again"),
+    }
+}
+
+fn prop(ui: &mut Ui, a: &mut Rect, label: &str, value: &str) {
+    let c = ui.c;
+    let r = a.cut_top(24.0).inset(14.0, 0.0);
+    ui.right(value, r, 12.5, 600, c.text);
+    ui.text(label, rect(r.x, r.y, r.w * 0.55, r.h), 12.5, 400, c.dim);
+}
+
+/// The expanded detail under a network, like the Windows menu: status,
+/// password when needed, connect automatically, properties, actions.
+fn wifi_detail(ui: &mut Ui, a: &mut Rect, w: &ledge_platform::net::Wifi) {
+    let (st, c) = (ui.st, ui.c);
+    let h = ledge_core::wifi::detail_height(w.needs_password(), st.wifi_properties, wifi_error(st, w).is_some());
+    let card = a.cut_top(h).inset(0.0, 2.0);
+    ui.p.fill(card, 14.0, c.card);
+    let mut d = card;
+    let status = if w.connected {
+        tr("Connected")
+    } else if w.known {
+        tr("Saved network")
+    } else if w.secure {
+        tr("Secured network")
+    } else {
+        tr("Open network")
+    };
+    let mut r = d.cut_top(34.0).inset(14.0, 0.0);
+    if w.secure {
+        ui.p.icon(g::LOCK, r.cut_left(16.0), 11.0, c.dim);
+        r.cut_left(6.0);
+    }
+    ui.text(&format!("{status} · {}", tr(w.security.label())), r, 12.5, 600, if w.connected { c.accent } else { c.text });
+    if w.needs_password() {
+        let mut f = d.cut_top(46.0).inset(10.0, 4.0);
+        let eye = f.cut_right(38.0);
+        f.cut_right(6.0);
+        ui.field(f, Field::WifiPassword, tr("Password"), Some(g::KEY), 13.0);
+        ui.icon_button(
+            eye.center(34.0, 34.0),
+            if st.wifi_show_password { g::HIDE } else { g::EYE },
+            if st.wifi_show_password { tr("Hide password") } else { tr("Show password") },
+            Act::WifiShowPassword,
+        );
+    }
+    // Connect automatically, as a checkbox row.
+    let r = d.cut_top(34.0).inset(10.0, 2.0);
+    let box_r = rect(r.x + 4.0, r.cy() - 10.0, 20.0, 20.0);
+    ui.p.fill(box_r, 6.0, if st.wifi_auto { c.accent } else { c.track });
+    if st.wifi_auto {
+        ui.p.icon(g::CHECK, box_r, 12.0, c.on_accent);
+    }
+    ui.text(tr("Connect automatically"), rect(r.x + 34.0, r.y, r.w - 34.0, r.h), 13.0, 400, c.text);
+    ui.spot(r, tr("Connect automatically"), 10.0, Act::WifiAuto(!st.wifi_auto)).role = Role::Toggle(st.wifi_auto);
+    if st.wifi_properties {
+        prop(ui, &mut d, tr("Signal"), &format!("{}%", w.signal));
+        prop(ui, &mut d, tr("Band"), if w.band.is_empty() { "—" } else { &w.band });
+        let channel = w.channel.map_or("—".to_string(), |n| n.to_string());
+        prop(ui, &mut d, tr("Channel"), &channel);
+        prop(ui, &mut d, tr("Security"), tr(w.security.label()));
+        prop(ui, &mut d, tr("IP address"), w.ip.as_deref().unwrap_or("—"));
+    }
+    if let Some(e) = wifi_error(st, w) {
+        let r = d.cut_top(26.0).inset(14.0, 0.0);
+        ui.text(tr_key(e), r, 12.0, 400, c.warn);
+    }
+    let mut row = d.cut_top(48.0).inset(10.0, 6.0);
+    if w.can_forget() {
+        ui.button(row.cut_left(96.0), None, tr("Forget"), Kind::Normal, Act::WifiForget(w.ssid.clone()));
+        row.cut_left(8.0);
+    }
+    ui.button(row.cut_left(104.0), None, tr("Properties"), Kind::Normal, Act::WifiProperties(w.ssid.clone()));
+    row.cut_left(8.0);
+    if w.connected {
+        ui.button(row, None, tr("Disconnect"), Kind::Primary, Act::Disconnect);
+    } else {
+        ui.button(row, None, tr("Connect"), Kind::Primary, Act::WifiConnect(w.ssid.clone()));
     }
 }
 
@@ -370,15 +498,47 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.bluetooth.unwrap_or(false);
     head(ui, &mut a, "Bluetooth", st.net.bluetooth.map(|on| (on, Act::Bluetooth(!on))));
-    let foot = a.cut_bottom(36.0);
-    ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
+    let foot = a.cut_bottom(36.0).columns(2, 8.0);
+    ui.button(foot[0], Some(g::RESTART), tr("Refresh"), Kind::Normal, Act::WifiRefresh);
+    ui.button(foot[1], Some(g::ADD), tr("Add device"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
     a.cut_bottom(10.0);
     if !on {
         ui.empty(a, g::BLUETOOTH, tr("Bluetooth is off"), "");
     } else if st.net.devices.is_empty() {
-        ui.empty(a, g::BLUETOOTH, tr("No paired devices"), "");
+        ui.empty(a, g::BLUETOOTH, tr("No devices found"), tr("Put a device in pairing mode, then refresh"));
     } else {
-        ui.out.body = Some((a, st.net.devices.len() as f32 * 48.0));
+        let detail = st.net.devices.iter().find(|d| st.bt_open.as_deref() == Some(&d.id)).map_or(0.0, |d| ledge_core::bluetooth::detail_height(d.battery.is_some(), d.connected));
+        let heads = 28.0 + if st.net.devices.iter().any(|d| !d.paired) { 28.0 } else { 0.0 };
+        ui.out.body = Some((a, heads + st.net.devices.len() as f32 * 48.0 + detail));
+    }
+}
+
+fn bt_detail(ui: &mut Ui, a: &mut Rect, d: &ledge_platform::net::Bluetooth) {
+    let c = ui.c;
+    let h = ledge_core::bluetooth::detail_height(d.battery.is_some(), d.connected);
+    let card = a.cut_top(h).inset(0.0, 2.0);
+    ui.p.fill(card, 14.0, c.card);
+    let mut drect = card;
+    let r = drect.cut_top(34.0).inset(14.0, 0.0);
+    ui.text(&format!("{} · {}", tr(d.status_key()), if d.le { "Bluetooth LE" } else { "Bluetooth" }), r, 12.5, 600, if d.connected { c.accent } else { c.text });
+    if let Some(b) = d.battery {
+        prop(ui, &mut drect, tr("Battery"), &format!("{b}%"));
+    }
+    if d.connected {
+        let r = drect.cut_top(26.0).inset(14.0, 0.0);
+        ui.text(tr("Windows does not let apps disconnect Bluetooth"), r, 11.5, 400, c.dim);
+    }
+    let mut row = drect.cut_top(48.0).inset(10.0, 6.0);
+    if d.can_remove() {
+        ui.button(row.cut_left(96.0), None, tr("Remove"), Kind::Normal, Act::BtRemove(d.id.clone()));
+        row.cut_left(8.0);
+    }
+    if d.connected {
+        ui.button(row, None, tr("Bluetooth settings"), Kind::Primary, Act::Url("ms-settings:bluetooth".into()));
+    } else if d.can_pair() {
+        ui.button(row, None, tr("Pair"), Kind::Primary, Act::BtPair(d.id.clone()));
+    } else {
+        ui.button(row, None, tr("Connect"), Kind::Primary, Act::BtConnect(d.id.clone()));
     }
 }
 
@@ -436,42 +596,74 @@ pub fn body(ui: &mut Ui, q: Quick) {
     match q {
         Quick::Wifi => {
             for w in &st.net.networks {
+                let open = st.wifi_ask.as_deref() == Some(&w.ssid);
                 let r = a.cut_top(48.0).inset(0.0, 2.0);
-                let ask = w.secure && !w.known;
-                ui.spot(r, &w.ssid, 12.0, if w.connected { Act::Disconnect } else { Act::Connect(w.ssid.clone(), ask) }).role = Role::Radio(w.connected);
+                if open || w.connected {
+                    ui.p.fill(r, 12.0, c.card);
+                }
+                let spot = ui.spot(r, &w.ssid, 12.0, Act::WifiOpen(w.ssid.clone()));
+                spot.role = Role::Radio(w.connected);
+                spot.alt = Act::Open(What::Menu(Menu::Wifi(w.ssid.clone())));
+                spot.detail = if w.connected { tr("Connected").into() } else { String::new() };
                 let mut r = r.inset(12.0, 0.0);
                 ui.p.icon(g::WIFI[(w.signal as usize / 25).clamp(1, 4)], r.cut_left(20.0), 16.0, if w.connected { c.accent } else { c.text });
                 r.cut_left(12.0);
+                ui.p.icon(if open { g::UP } else { g::DOWN }, r.cut_right(18.0), 11.0, c.faint);
                 if w.secure {
                     ui.p.icon(g::LOCK, r.cut_right(18.0), 11.0, c.faint);
                 }
                 if w.connected {
+                    let badge = r.cut_right(86.0).center(80.0, 20.0);
+                    ui.p.fill(badge, 10.0, c.accent.alpha(0.25));
+                    ui.center(tr("Connected"), badge, 11.0, 600, c.accent);
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                    ui.text(tr("Connected"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
-                } else if st.net.failed.as_deref() == Some(&w.ssid) {
+                    ui.text(&format!("{}%{}", w.signal, if w.band.is_empty() { String::new() } else { format!(" · {}", w.band) }), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                } else if wifi_error(st, w).is_some() && !open {
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 400, c.text);
                     ui.text(tr("Could not connect"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.warn);
+                } else if w.known {
+                    ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 400, c.text);
+                    ui.text(tr("Saved"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
                 } else {
                     ui.text(&w.ssid, r, 13.0, 400, c.text);
                 }
-                if st.wifi_ask.as_deref() == Some(&w.ssid) {
-                    let mut f = a.cut_top(46.0).inset(0.0, 4.0);
-                    ui.button(f.cut_right(90.0), None, tr("Connect"), Kind::Primary, Act::Submit(Field::WifiPassword));
-                    f.cut_right(8.0);
-                    ui.field(f, Field::WifiPassword, tr("Password"), Some(g::KEY), 13.0);
+                if open {
+                    wifi_detail(ui, &mut a, w);
                 }
             }
         }
         Quick::Bluetooth => {
+            if let Some(e) = &st.net.bt_error {
+                let r = a.cut_top(28.0).inset(4.0, 0.0);
+                ui.text(tr_key(e), r, 12.0, 400, c.warn);
+            }
+            let mut headed = [false, false];
             for d in &st.net.devices {
-                let mut r = a.cut_top(48.0).inset(12.0, 2.0);
+                let group = if d.paired { 0 } else { 1 };
+                if !headed[group] {
+                    headed[group] = true;
+                    ui.text(if group == 0 { tr("Paired devices") } else { tr("Nearby devices") }, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+                }
+                let open = st.bt_open.as_deref() == Some(&d.id);
+                let r = a.cut_top(48.0).inset(0.0, 2.0);
+                if open || d.connected {
+                    ui.p.fill(r, 12.0, c.card);
+                }
+                let spot = ui.spot(r, &d.name, 12.0, Act::BtOpen(d.id.clone()));
+                spot.role = Role::Radio(d.connected);
+                spot.alt = Act::Open(What::Menu(Menu::Bluetooth(d.id.clone())));
+                let mut r = r.inset(12.0, 0.0);
                 ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
                 r.cut_left(12.0);
+                ui.p.icon(if open { g::UP } else { g::DOWN }, r.cut_right(18.0), 11.0, c.faint);
                 if let Some(b) = d.battery {
                     ui.right(&format!("{b}%"), r.cut_right(44.0), 12.5, 600, c.dim);
                 }
                 ui.text(&d.name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                ui.text(if d.connected { tr("Connected") } else { tr("Paired") }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                ui.text(tr(d.status_key()), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, if d.connected { c.accent } else { c.dim });
+                if open {
+                    bt_detail(ui, &mut a, d);
+                }
             }
         }
         Quick::Sound => {

@@ -492,3 +492,40 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
 }
+
+/// A full-screen scrim for the game window: the desktop behind it,
+/// blurred live by the compositor and dimmed, fading in. With
+/// transparency off (`blur` false) it is the dim alone. Removing the
+/// visual removes the blur with it; it never takes input, the
+/// overlay's mask alone decides that.
+pub fn scrim(gfx: &Rc<Gfx>, w: f32, h: f32, dark: bool, blur: bool, reduced_motion: bool) -> Result<ContainerVisual> {
+    let c = &gfx.compositor;
+    let root = c.CreateContainerVisual()?;
+    root.SetSize(Vector2 { X: w, Y: h })?;
+    if blur {
+        if let Ok(behind) = c.CreateHostBackdropBrush() {
+            let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+            let sat = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if dark { 1.25 } else { 1.1 });
+            let fx = Effect::blur(sat.cast::<IGraphicsEffectSource>()?, 18.0);
+            if let Ok(brush) = c.CreateEffectFactory(&fx).and_then(|f| f.CreateBrush()) {
+                brush.SetSourceParameter(h!("behind"), &behind)?;
+                let v = c.CreateSpriteVisual()?;
+                v.SetSize(Vector2 { X: w, Y: h })?;
+                v.SetBrush(&brush)?;
+                root.Children()?.InsertAtTop(&v)?;
+            }
+        }
+    }
+    let dim = c.CreateSpriteVisual()?;
+    dim.SetSize(Vector2 { X: w, Y: h })?;
+    let alpha = if dark { 0.34 } else { 0.22 };
+    dim.SetBrush(&c.CreateColorBrushWithColor(ui_color(Color { r: 0.02, g: 0.03, b: 0.06, a: alpha }))?)?;
+    root.Children()?.InsertAtTop(&dim)?;
+    if reduced_motion {
+        root.SetOpacity(1.0)?;
+    } else {
+        root.SetOpacity(0.0)?;
+        fade(&root, Some(0.0), 1.0, Duration::from_millis(220), Duration::ZERO)?;
+    }
+    Ok(root)
+}
