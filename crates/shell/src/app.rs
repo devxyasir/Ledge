@@ -254,6 +254,13 @@ pub struct App {
     season_since: Option<(ledge_core::seasons::Season, Instant)>,
     snow_last: Option<(i32, i32, Instant)>,
     season_logged: String,
+    /// When the season window's z-order was last re-asserted, how
+    /// many cursor-touch wakeups have run, and when island caps
+    /// last repainted: the optimisation budgets, in one place.
+    season_z_at: Option<Instant>,
+    season_wakeups: u64,
+    cap_painted_at: Option<Instant>,
+    cap_dirty: bool,
     saver: bool,
     quit: bool,
 }
@@ -345,6 +352,10 @@ impl App {
             season_since: None,
             snow_last: None,
             season_logged: String::new(),
+            season_z_at: None,
+            season_wakeups: 0,
+            cap_painted_at: None,
+            cap_dirty: false,
             saver: power::battery_saver(),
             apps_at: None,
             apps_again: vec![],
@@ -1664,6 +1675,13 @@ impl App {
     /// the network on its own.
     fn sync_seasons(&mut self, force_z: bool) {
         use ledge_core::seasons as sz;
+        // Re-asserting z-order every look-around (2s) touched the
+        // window manager for nothing; ten seconds is plenty, and a
+        // rebuilt or returning pool asserts its own place anyway.
+        let force_z = force_z && self.season_z_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
+        if force_z {
+            self.season_z_at = Some(Instant::now());
+        }
         let cfg = self.st.cfg.seasons;
         let month = ledge_core::date::Date::of(self.st.now).m;
         let signal = match (&self.st.cfg.weather.town, &self.st.weather) {
@@ -1690,7 +1708,15 @@ impl App {
             });
             runs.push(run);
             let span = screen.bar.iter().map(|(_, s)| s.rect).reduce(|a, b| rect(a.x.min(b.x), a.y, a.right().max(b.right()) - a.x.min(b.x), a.h));
-            let frame = crate::seasons::Frame { season: found.season, run, cfg, evening, elapsed, bar_bottom: self.st.cfg.bar.edge == Edge::Bottom, bar_span: span.map(|r| (r.x, r.right())) };
+            let frame = crate::seasons::Frame {
+                season: found.season,
+                run,
+                cfg,
+                evening,
+                elapsed,
+                bar_bottom: self.st.cfg.bar.edge == Edge::Bottom,
+                bar_span: span.map(|r| ((r.x / 32.0).floor() * 32.0, (r.right() / 32.0).ceil() * 32.0)),
+            };
             let changed = screen.seasons.sync(&gfx, &screen.m, screen.scale, screen.ctx, &frame, force_z);
             if found.season.is_some() && run != sz::RunState::Paused {
                 on.push(screen.m.id);
@@ -1702,12 +1728,13 @@ impl App {
         }
         self.st.season_growth = sz::pile_scale(elapsed, cfg.intensity);
         let per = match (found.season, cfg.particles, self.screens.first()) {
-            (Some(_), true, Some(s)) => sz::total(sz::counts_for_quality(cfg.intensity, cfg.quality, s.m.w, s.m.h)),
-            (Some(_), true, None) => sz::total(sz::counts_for_quality(cfg.intensity, cfg.quality, 1920, 1080)),
+            (Some(_), true, Some(s)) => sz::total(sz::counts_at(cfg.intensity, cfg.quality, s.m.w, s.m.h, s.scale)),
+            (Some(_), true, None) => sz::total(sz::counts_at(cfg.intensity, cfg.quality, 1920, 1080, 1.0)),
             _ => 0,
         };
         let screens = self.screens.len();
-        let counts = (per, sz::POOL_CAP, if found.season.is_some() { sz::estimated_memory(per, screens.max(1)) } else { 0 }, screens);
+        let scale = self.screens.first().map_or(1.0, |s| s.scale);
+        let counts = (per, sz::POOL_CAP, if found.season.is_some() { sz::estimated_bytes(found.season, cfg.quality, scale, per, screens.max(1)) } else { 0 }, screens);
         if self.st.season != found.season || self.st.season_reason != found.reason || self.st.season_on != on || self.st.season_counts != counts {
             self.st.season = found.season;
             self.st.season_reason = found.reason;
@@ -1728,7 +1755,7 @@ impl App {
         // or Autumn (summer sand does not answer the cursor).
         if matches!(found.season, Some(sz::Season::Winter | sz::Season::Spring | sz::Season::Autumn)) && runs.contains(&sz::RunState::Run) {
             if !self.waiting(Tick::SnowTrail) {
-                self.after(Tick::SnowTrail, 110);
+                self.after(Tick::SnowTrail, 160);
             }
         } else {
             self.cancel(Tick::SnowTrail);
@@ -1765,7 +1792,10 @@ impl App {
                     opts.append(true);
                 }
                 if let Ok(mut f) = opts.open(&path) {
-                    let _ = writeln!(f, "{} {line}", self.st.now);
+                    // Counters ride along on change lines only, so
+                    // the log itself never becomes a wakeup source.
+                    let (repaints, cuts) = self.screens.iter().map(|s| s.seasons.stats()).fold((0u64, 0u64), |(a, b), (r, c)| (a + r, b + c));
+                    let _ = writeln!(f, "{} {line} touch_wakeups={} drift_repaints={repaints} drift_cuts={cuts}", self.st.now, self.season_wakeups);
                 }
             }
         }
@@ -1778,6 +1808,7 @@ impl App {
     /// and stops being scheduled outside a running touch season.
     fn snow_trail(&mut self) {
         use ledge_core::seasons as sz;
+        self.season_wakeups += 1;
         if !matches!(self.st.season, Some(sz::Season::Winter | sz::Season::Spring | sz::Season::Autumn)) {
             self.snow_last = None;
             return;
@@ -1840,12 +1871,11 @@ impl App {
                     })
                     .map(|(island, surf)| (*island, surf.rect));
                 if let Some((island, r)) = hit {
-                    let name = format!("{island:?}");
-                    let pos = self.st.cap_snow.iter().position(|(m, n, _)| *m == screen.m.id && *n == name);
+                    let pos = self.st.cap_snow.iter().position(|(m, n, _)| *m == screen.m.id && *n == island as u8);
                     let idx = match pos {
                         Some(i) => i,
                         None => {
-                            self.st.cap_snow.push((screen.m.id, name, sz::SnowField::new(96)));
+                            self.st.cap_snow.push((screen.m.id, island as u8, sz::SnowField::new(96)));
                             self.st.cap_snow.len() - 1
                         }
                     };
@@ -1860,7 +1890,15 @@ impl App {
                 }
             }
         }
-        if cap_changed {
+        // Island caps repaint on the core budget, not every tick:
+        // the field moves each tick, the bar redraws at most about
+        // eight times a second while a gap settles, and once more
+        // when it has closed (busy goes false with cap_changed set
+        // by the closing refill, which passes the budget by then).
+        self.cap_dirty |= cap_changed;
+        if self.cap_dirty && self.cap_painted_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(sz::CAP_REPAINT_MS)) {
+            self.cap_painted_at = Some(Instant::now());
+            self.cap_dirty = false;
             self.dirty |= topic::SEASON;
         }
         // Near a corner or still settling: look again soon. Else rest.
@@ -1871,7 +1909,7 @@ impl App {
             let (_, y) = s.point(px - s.m.x, py - s.m.y);
             y > s.ctx.h - 190.0 || y < 70.0 || y > s.ctx.h - 70.0
         });
-        self.after(Tick::SnowTrail, if busy || near_snow { 42 } else { 140 });
+        self.after(Tick::SnowTrail, sz::touch_interval_ms(busy, near_snow));
     }
 
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
