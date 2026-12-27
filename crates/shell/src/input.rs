@@ -452,6 +452,12 @@ impl App {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.bar_hot(cx, local));
         }
         self.pointer = at.map(|(x, y)| (win, x, y));
+        // Bubble Shooter aim follows the pointer over its window.
+        if let Some((x, y)) = at {
+            if let Some(r) = self.screens[n].surface(Slot::Sheet).map(|f| f.rect) {
+                self.bubble_pointer((x - r.x, y - r.y), (r.w, r.h));
+            }
+        }
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
@@ -1126,10 +1132,29 @@ impl App {
             if k == VK_ESCAPE {
                 if (self.st.games.screen == GameScreen::TicTacToe && !self.st.games.paused && !self.st.games.round.over())
                     || (self.st.games.screen == GameScreen::Sudoku && !self.st.games.paused && self.st.games.sudoku.as_ref().is_some_and(|g| g.state == ledge_games::SudokuState::Playing))
+                    || (self.st.games.screen == GameScreen::Runner && !self.st.games.paused && self.st.games.runner.state == ledge_games::RunnerState::Running)
+                    || (self.st.games.screen == GameScreen::BubblePlay && !self.st.games.paused && self.st.games.bubble.as_ref().is_some_and(|g| g.state == ledge_games::BubbleState::Playing))
                 {
                     self.game_act(GameAct::Pause);
                 } else {
                     self.close(true);
+                }
+                return;
+            }
+            if self.st.games.screen == GameScreen::Runner && !self.st.games.paused && matches!(k, VK_SPACE | VK_UP | VK_W) {
+                self.game_act(GameAct::RunnerJump);
+                return;
+            }
+            if self.st.games.screen == GameScreen::BubblePlay && !self.st.games.paused && self.st.games.bubble.as_ref().is_some_and(|g| g.state == ledge_games::BubbleState::Playing) {
+                // Left/Right aim, Space shoots, S or Tab swaps. Tab
+                // only swaps mid-level; on the win/fail card it goes
+                // back to moving focus between the buttons.
+                match k {
+                    VK_LEFT => self.game_act(GameAct::BubbleAim(-35)),
+                    VK_RIGHT => self.game_act(GameAct::BubbleAim(35)),
+                    VK_SPACE => self.game_act(GameAct::BubbleShoot),
+                    VK_S | VK_TAB => self.game_act(GameAct::BubbleSwap),
+                    _ => return,
                 }
                 return;
             }
