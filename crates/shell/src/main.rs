@@ -5,6 +5,7 @@ mod app;
 mod clips;
 mod corner_log;
 mod drop;
+mod games;
 mod guard;
 mod icons;
 mod input;

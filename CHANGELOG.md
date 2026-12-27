@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Ledge: what they will notice, in plain words.
 
+## 0.12.0
+
+### New
+
+- Games hub with Tic Tac Toe and Sudoku, shared lives, safe saves, glass window with desktop blur, Lite quality.
+- Wi-Fi panel like the original menu: connect, password, auto-connect, forget, properties, right-click menu.
+- Bluetooth pair, connect, remove and battery. Airplane, Hotspot, VPN and Project tiles.
+
 ## 0.11.1
 
 ### Changed

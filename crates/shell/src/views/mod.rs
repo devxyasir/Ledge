@@ -3,6 +3,7 @@ pub mod agent;
 pub mod bar;
 pub mod calendar;
 pub mod clips;
+pub mod games;
 pub mod home;
 pub mod menu;
 pub mod quick;
@@ -63,6 +64,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
         What::Seasons => tr("Seasons").into(),
+        What::Games => tr("Games").into(),
         What::Windows(id) => match st.tasks.iter().find(|t| t.id == *id) {
             // One profile's previews are named for that profile too.
             Some(t) => match st.task_profile(t) {
@@ -114,6 +116,7 @@ pub fn topics(w: &What) -> u32 {
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | MEDIA,
         What::Weather => WEATHER,
         What::Seasons => SEASON | WEATHER | VIEW,
+        What::Games => VIEW | CLOCK,
         What::Windows(_) | What::Carried(_) => APPS | ICONS,
         What::Agent => AGENT | EDIT | VIEW,
         What::Menu(_) => VIEW,
@@ -190,6 +193,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Seasons => seasons::SIZE,
+        What::Games => games::size(st, ctx),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => st.cfg.windows.preview_size.card(),
         What::Agent => agent::size(ctx),
@@ -251,6 +255,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
         What::Seasons => seasons::draw(ui),
+        What::Games => games::draw(ui),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Agent => agent::draw(ui),
         What::Menu(m) => menu::draw(ui, m),

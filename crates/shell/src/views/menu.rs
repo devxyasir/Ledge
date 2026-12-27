@@ -140,6 +140,39 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             i(g::POWER, tr("Shut down"), Act::Session(Session::ShutDown)),
         ],
         Menu::Tray(pid) => vec![bad(g::STOP, tr("End task"), Act::EndProcess(*pid))],
+        Menu::Wifi(ssid) => {
+            let w = st.net.networks.iter().find(|w| &w.ssid == ssid);
+            let mut v = vec![];
+            match w {
+                Some(w) if w.connected => v.push(i(g::CLOSE, tr("Disconnect"), Act::Disconnect)),
+                Some(_) => v.push(i(g::WIFI[4], tr("Connect"), Act::WifiConnect(ssid.clone()))),
+                None => {}
+            }
+            v.push(i(g::INFO, tr("Properties"), Act::WifiProperties(ssid.clone())));
+            if w.is_some_and(|w| w.can_forget()) {
+                v.push(bad(g::DELETE, tr("Forget network"), Act::WifiForget(ssid.clone())));
+            }
+            v.push(None);
+            v.push(i(g::RESTART, tr("Refresh"), Act::WifiRefresh));
+            v.push(i(g::SETTINGS, tr("Network settings"), Act::Url("ms-settings:network-wifi".into())));
+            v
+        }
+        Menu::Bluetooth(id) => {
+            let d = st.net.devices.iter().find(|d| &d.id == id);
+            let mut v = vec![];
+            match d {
+                Some(d) if d.connected => v.push(i(g::SETTINGS, tr("Bluetooth settings"), Act::Url("ms-settings:bluetooth".into()))),
+                Some(d) if d.can_pair() => v.push(i(g::ADD, tr("Pair"), Act::BtPair(id.clone()))),
+                Some(_) => v.push(i(g::BLUETOOTH, tr("Connect"), Act::BtConnect(id.clone()))),
+                None => {}
+            }
+            if d.is_some_and(|d| d.can_remove()) {
+                v.push(bad(g::DELETE, tr("Remove device"), Act::BtRemove(id.clone())));
+            }
+            v.push(None);
+            v.push(i(g::RESTART, tr("Refresh"), Act::WifiRefresh));
+            v
+        }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
             let mut v = vec![
