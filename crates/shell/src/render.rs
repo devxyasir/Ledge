@@ -151,6 +151,34 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "seasons" => What::Seasons,
+        "games" => What::Games,
+        "games-ttt" => {
+            st.games.screen = GameScreen::TicTacToe;
+            st.games.loaded = true;
+            st.games.score = (2, 1, 1);
+            for cell in [0, 4, 8, 2, 6] {
+                let _ = st.games.round.play(cell);
+                if st.games.round.turn() == ledge_games::Mark::O {
+                    let _ = st.games.round.computer_move(7);
+                }
+            }
+            What::Games
+        }
+        "games-sudoku" => {
+            st.games.screen = GameScreen::Sudoku;
+            st.games.loaded = true;
+            let mut game = ledge_games::SudokuGame::generate(ledge_games::SudokuDifficulty::Medium, 42);
+            game.tick(754, false);
+            if let Some(cell) = (0..81).find(|c| !game.given(*c)) {
+                game.notes_mode = true;
+                let _ = game.place(cell, 3);
+                let _ = game.place(cell, 7);
+                game.notes_mode = false;
+                st.games.sudoku_selected = cell;
+            }
+            st.games.sudoku = Some(game);
+            What::Games
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
@@ -578,8 +606,20 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
-    let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
-    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+    let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi {
+        ssid: s.into(),
+        signal,
+        secure,
+        known,
+        connected,
+        profile: if known { s.into() } else { String::new() },
+        security: if secure { os::net::Security::Wpa2Personal } else { os::net::Security::Open },
+        band: "5 GHz".into(),
+        channel: Some(36),
+        auto: known,
+        ip: connected.then(|| "192.168.1.42".into()),
+    };
+    let bt = |n: &str, connected, battery| os::net::Bluetooth { id: n.into(), name: n.into(), connected, paired: true, le: false, battery };
     st.net = os::net::Net {
         online: true,
         name: "Lighthouse".into(),
@@ -590,7 +630,10 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
         blocked: false,
         failed: Some("Harbour Guest".into()),
+        error: Some("Could not connect. Check the password and try again".into()),
         devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
+        hotspot: Some(false),
+        bt_error: None,
     };
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });

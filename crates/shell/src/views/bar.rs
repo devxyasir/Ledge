@@ -316,6 +316,13 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             // findable, and the status island simply grows by it.
             f.add(34.0, |ui, r| {
                 let q = r.center(30.0, 32.0);
+                let s = ui.spot(q, tr("Games"), 11.0, Act::Toggle(What::Games));
+                s.alt = Act::Open(What::Menu(Menu::Bar));
+                s.tip = Some(tr("Games").into());
+                super::games::glyph(ui.p, q.center(24.0, 24.0), c.text);
+            });
+            f.add(34.0, |ui, r| {
+                let q = r.center(30.0, 32.0);
                 let s = ui.spot(q, tr("Seasons"), 11.0, Act::Toggle(What::Seasons));
                 s.alt = Act::Open(What::Menu(Menu::Bar));
                 s.detail = super::seasons::detected_line(st);
