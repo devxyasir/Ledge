@@ -41,6 +41,8 @@ pub enum What {
     Weather,
     /// The season card: pick a season, or let the weather and date.
     Seasons,
+    /// The game hub and the game open in it.
+    Games,
     /// The windows of one app.
     Windows(String),
     /// One of them, taken from there by the pointer.
@@ -76,6 +78,9 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(u32),
+    /// A Wi-Fi network, by SSID.
+    Wifi(String),
+    Bluetooth(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,7 +291,21 @@ pub enum Act {
     Session(Session),
     Wifi(bool),
     Bluetooth(bool),
-    Connect(String, bool),
+    /// Expand or collapse a network's detail.
+    WifiOpen(String),
+    /// Connect the expanded network, using the typed password if needed.
+    WifiConnect(String),
+    WifiAuto(bool),
+    WifiShowPassword,
+    WifiProperties(String),
+    WifiForget(String),
+    WifiRefresh,
+    BtOpen(String),
+    BtPair(String),
+    BtConnect(String),
+    BtRemove(String),
+    Airplane,
+    Hotspot,
     Disconnect,
     Output(String),
     Mute,
@@ -343,8 +362,105 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    /// Anything inside the game hub.
+    Game(GameAct),
     Quit,
     RestartExplorer,
+}
+
+/// What can be asked for inside the game hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameAct {
+    /// Open Tic Tac Toe from the hub.
+    TicTacToe,
+    /// Open Sudoku from the hub.
+    Sudoku,
+    SudokuCell(usize),
+    SudokuDigit(u8),
+    SudokuNotes,
+    SudokuErase,
+    SudokuUndo,
+    SudokuHint,
+    SudokuNew(ledge_games::SudokuDifficulty),
+    /// Back to the hub.
+    Hub,
+    /// How to play, for the open game or the hub.
+    Help,
+    Cell(usize),
+    NewRound,
+    Restart,
+    Pause,
+    Resume,
+    Sound,
+    Unlimited,
+    /// Lite quality on/off.
+    Lite,
+    Mode(ledge_games::Mode),
+    Difficulty(ledge_games::Difficulty),
+    Fullscreen,
+}
+
+/// Which page of the game hub is showing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GameScreen {
+    #[default]
+    Hub,
+    TicTacToe,
+    Sudoku,
+    Help,
+}
+
+/// The game hub's own state. The save is read when the hub first
+/// opens and written back on every change; nothing here runs while
+/// the hub is closed.
+pub struct GamesUi {
+    pub screen: GameScreen,
+    pub paused: bool,
+    pub fullscreen: bool,
+    /// Where the window was dragged to, from the middle of the screen.
+    pub offset: (f32, f32),
+    /// Window size the user dragged it to, in interface units.
+    pub win_size: (f32, f32),
+    pub save: ledge_games::Save,
+    pub loaded: bool,
+    pub round: ledge_games::Round,
+    /// Session score: X rounds, draws, O rounds.
+    pub score: (u32, u32, u32),
+    /// When the last mark landed, for its pop and the win particles.
+    pub landed: Option<std::time::Instant>,
+    /// The computer is about to move.
+    pub thinking: bool,
+    /// The Sudoku game, made when first opened.
+    pub sudoku: Option<ledge_games::SudokuGame>,
+    pub sudoku_selected: usize,
+    /// Last mistake or hint cell, for its shake or glow: cell, when,
+    /// and whether it was a mistake.
+    pub sudoku_flash: Option<(usize, std::time::Instant, bool)>,
+    /// When the Sudoku timer last counted, so pauses never count.
+    pub sudoku_clock: Option<std::time::Instant>,
+    pub sudoku_seed: u64,
+}
+impl Default for GamesUi {
+    fn default() -> Self {
+        GamesUi {
+            screen: GameScreen::Hub,
+            paused: false,
+            fullscreen: false,
+            offset: (0.0, 0.0),
+            win_size: (880.0, 660.0),
+            save: ledge_games::Save::default(),
+            loaded: false,
+            round: ledge_games::Round::default(),
+            score: (0, 0, 0),
+            landed: None,
+            thinking: false,
+            sudoku: None,
+            sudoku_selected: 40,
+            sudoku_flash: None,
+            sudoku_clock: None,
+            sudoku_seed: 0,
+        }
+    }
 }
 
 /// Something that can be dragged into another program: a thing from
@@ -633,7 +749,14 @@ pub struct State {
     /// Which of them, in search, in that list and in the switcher.
     pub selected: usize,
     pub screen_day: i64,
+    /// The network whose detail is expanded in the Wi-Fi panel.
     pub wifi_ask: Option<String>,
+    pub wifi_auto: bool,
+    pub wifi_show_password: bool,
+    pub wifi_properties: bool,
+    pub wifi_error: Option<String>,
+    pub bt_open: Option<String>,
+    pub airplane: bool,
     pub switch: Vec<isize>,
     pub monitor: isize,
     /// How each coding agent stands here: not found, found, connected, or
@@ -693,6 +816,7 @@ pub struct State {
     /// The settings row a search jump landed on, by its English
     /// label, highlighted until another page is chosen by hand.
     pub settings_highlight: Option<&'static str>,
+    pub games: GamesUi,
 }
 
 /// The 9Router toggle, in memory only. Nothing runs until the user turns
@@ -831,6 +955,12 @@ impl State {
             selected: 0,
             screen_day: 0,
             wifi_ask: None,
+            wifi_auto: true,
+            wifi_show_password: false,
+            wifi_properties: false,
+            wifi_error: None,
+            bt_open: None,
+            airplane: false,
             switch: vec![],
             monitor: 0,
             claude_detect: Default::default(),
@@ -862,6 +992,7 @@ impl State {
             settings_snapshot: None,
             settings_open: false,
             settings_highlight: None,
+            games: GamesUi::default(),
         }
     }
     pub fn today(&self) -> Date {
