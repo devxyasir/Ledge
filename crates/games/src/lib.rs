@@ -5,8 +5,12 @@
 //! lives here so each new game only brings its own rules.
 use serde::{Deserialize, Serialize};
 
+pub mod bubble;
 pub mod layout;
+pub mod runner;
 pub mod sudoku;
+pub use bubble::{BubbleGame, BubbleState, FailReason, Flying, ShotEvents};
+pub use runner::{darkness_at, Obstacle, ObstacleKind, RunnerGame, RunnerState, RunnerStats};
 use std::collections::BTreeMap;
 pub use sudoku::{count_solutions, Placed, SudokuDifficulty, SudokuGame, SudokuState, SudokuStats};
 
@@ -182,6 +186,12 @@ pub struct Save {
     pub sudoku_stats: SudokuStats,
     /// The Sudoku game in progress, so closing keeps it.
     pub sudoku_game: Option<SudokuGame>,
+    /// Runner best score and runs.
+    #[serde(default)]
+    pub runner_stats: RunnerStats,
+    /// The Bubble Shooter level in progress, so closing keeps it.
+    #[serde(default)]
+    pub bubble_game: Option<BubbleGame>,
 }
 impl Default for Save {
     fn default() -> Self {
@@ -195,6 +205,8 @@ impl Default for Save {
             ttt_round: None,
             sudoku_stats: SudokuStats::default(),
             sudoku_game: None,
+            runner_stats: RunnerStats::default(),
+            bubble_game: None,
         }
     }
 }
@@ -222,9 +234,15 @@ impl Save {
             round.sanitize();
         }
         self.sudoku_stats.sanitize();
+        self.runner_stats.sanitize();
         if let Some(game) = &mut self.sudoku_game {
             if !game.sanitize() {
                 self.sudoku_game = None;
+            }
+        }
+        if let Some(game) = &mut self.bubble_game {
+            if !game.sanitize() {
+                self.bubble_game = None;
             }
         }
     }
@@ -539,6 +557,8 @@ mod tests {
         sudoku.tick(30, false);
         save.sudoku_game = Some(sudoku);
         save.sudoku_stats.record_win(SudokuDifficulty::Medium, 300);
+        save.runner_stats.record(321);
+        save.bubble_game = Some(BubbleGame::new(5, 42));
         assert_eq!(Save::parse(&save.to_bytes()), save);
     }
 

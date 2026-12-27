@@ -452,13 +452,13 @@ mod tests {
     fn secrets_never_reach_the_summary() {
         let c = chat(&[
             (true, "Remember that my api key is sk-1234567890abcdef. I prefer dark mode."),
-            (true, "the password is hunter2\nI live in Dubai"),
+            (true, "the password is example-value\nI live in Dubai"),
             (false, "Your token abcdefghijklmnopqrstuvwxyz0123456789 was saved."),
             (true, "thanks"),
         ]);
         let summary = summarize_memory(&c, DEFAULT_MEMORY_CHARS);
         assert!(!summary.contains("sk-"), "{summary}");
-        assert!(!summary.contains("hunter2"), "{summary}");
+        assert!(!summary.contains("example-value"), "{summary}");
         assert!(!summary.contains("abcdefghijklmnopqrstuvwxyz0123"), "{summary}");
         assert!(summary.contains("I prefer dark mode"), "{summary}");
         assert!(summary.contains("I live in Dubai"), "{summary}");
@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(summarize_memory(&turns, 0), "");
         assert_eq!(summarize_memory(&[], 400), "");
         // Nothing safe to keep means empty, not a heading alone.
-        assert_eq!(summarize_memory(&chat(&[(true, "password: hunter2")]), 400), "");
+        assert_eq!(summarize_memory(&chat(&[(true, "password: example-value")]), 400), "");
     }
 
     #[test]
