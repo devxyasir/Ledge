@@ -15,8 +15,9 @@ use ledge_compose::{Gfx, Layer as PaintLayer, Painter};
 use ledge_core::color::{rgb, Color};
 use ledge_core::rect;
 use ledge_core::seasons::{
-    clumps_for, counts_for_quality, crumble_for, drift_height, fbm2, firefly_glow, flake_kind, flake_look, flowers, glints, grass_bend, grass_blades, gust_offset, hash01, leaf_look, mound_height,
-    particle_style, pebbles, pile_full_secs, pile_scale, ripples, scattered_leaves, snow_light, streaks, sun_rays, total, Clump, FlakeKind, Quality, RunState, Season, SeasonsCfg, SnowField, Where,
+    clumps_for, counts_at, crumble_for, drift_height, fbm2, firefly_glow, flake_kind, flake_look, flowers, glints, grass_bend, grass_blades, gust_offset, hash01, leaf_look, mound_height, paint_scale,
+    particle_style, pebbles, pile_full_secs, pile_scale, ripples, scattered_leaves, snow_light, streaks, sun_rays, Clump, FlakeKind, Quality, RunState, Season, SeasonsCfg, SnowField, Where,
+    DRIFT_REPAINT_MS, TOUCH_RESTART_MS,
 };
 
 /// Winter's one colour grade, shared by caps, drifts, snowman and
@@ -102,18 +103,24 @@ struct Drift {
     width: f32,
     field: SnowField,
     layer: PaintLayer,
+    /// A cut or refill not yet painted, and when it last painted:
+    /// repaints are coalesced to the core budget, never per tick.
+    dirty: bool,
+    painted_at: std::time::Instant,
 }
 
 struct Segment {
     visual: SpriteVisual,
     x: f32,
     width: f32,
+    touched_at: std::time::Instant,
 }
 
 struct Touch {
     root: ContainerVisual,
     segments: Vec<Segment>,
     debris: Vec<(SpriteVisual, std::time::Instant)>,
+    free: Vec<SpriteVisual>,
     brush: Option<PaintLayer>,
     scale: f32,
     h: f32,
@@ -122,10 +129,13 @@ struct Touch {
 }
 
 struct WinterTrail {
+    repaints: u64,
+    cuts: u64,
     root: ContainerVisual,
     drifts: Vec<Drift>,
     /// Clump visuals still falling, with when they may be dropped.
     clumps: Vec<(SpriteVisual, std::time::Instant)>,
+    free: Vec<SpriteVisual>,
     clump_brush: Option<PaintLayer>,
     scale: f32,
     h: f32,
@@ -216,6 +226,31 @@ impl Seasons {
         }
     }
 
+    /// Paint one drift if it is dirty and the repaint budget allows
+    /// (or `force`, for the final whole state). The field is borrowed
+    /// in place; nothing is cloned per repaint.
+    fn paint_drift(drift: &mut Drift, scale: f32, quality: Quality, force: bool) -> bool {
+        if !drift.dirty {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if !force && now.duration_since(drift.painted_at) < Duration::from_millis(DRIFT_REPAINT_MS) {
+            return false;
+        }
+        let Drift { left, width, field, layer, .. } = drift;
+        let (left, width) = (*left, *width);
+        let _ = layer.paint(width, 170.0, paint_scale(scale, quality), |p| corner(p, width, Season::Winter, left, quality, Some(field)));
+        let _ = layer.stretch();
+        drift.dirty = false;
+        drift.painted_at = now;
+        true
+    }
+
+    /// (drift repaints, cuts) since this pool was built, for the log.
+    pub fn stats(&self) -> (u64, u64) {
+        self.built.as_ref().and_then(|b| b.winter.as_ref()).map_or((0, 0), |t| (t.repaints, t.cuts))
+    }
+
     /// The cursor moved through this screen's snow at (`x`, `y`)
     /// interface units. Only the corner drifts live here; island
     /// caps are cut by the app, which owns the bar. Returns the
@@ -227,10 +262,11 @@ impl Seasons {
             return vec![];
         }
         let Some(t) = &mut b.winter else { return vec![] };
-        let h = t.h;
+        let (h, scale) = (t.h, t.scale);
         if y < h - 175.0 {
             return vec![];
         }
+        let mut result: Option<(bool, Vec<Clump>)> = None;
         for drift in &mut t.drifts {
             let u = if drift.left { x / drift.width } else { (w - x) / drift.width };
             if !(0.0..=1.0).contains(&u) {
@@ -245,16 +281,22 @@ impl Seasons {
             if taken <= 0.02 {
                 return vec![];
             }
-            let (left, width) = (drift.left, drift.width);
-            let field = drift.field.clone();
-            let _ = drift.layer.paint(width, 170.0, t.scale, |p| corner(p, width, Season::Winter, left, quality, Some(&field)));
-            let _ = drift.layer.stretch();
+            drift.dirty = true;
+            let painted = Self::paint_drift(drift, scale, quality, false);
             let mut out = clumps_for(taken, x, y, seed, quality);
             out.extend(crumble_for(taken, x, y, seed ^ 0xC12, quality));
-            return out;
+            result = Some((painted, out));
+            break;
         }
         let _ = gfx;
-        vec![]
+        match result {
+            Some((painted, out)) => {
+                t.cuts += 1;
+                t.repaints += painted as u64;
+                out
+            }
+            None => vec![],
+        }
     }
 
     /// Throw clumps: each is one sprite visual whose fall is
@@ -289,12 +331,30 @@ impl Seasons {
         let Some(brush_layer) = &t.clump_brush else { return };
         let c = &gfx.compositor;
         let now = std::time::Instant::now();
-        t.clumps.retain(|(_, until)| *until > now);
+        // Landed clumps go back to a small free list instead of
+        // being destroyed and recreated on the next cut.
+        let mut i = 0;
+        while i < t.clumps.len() {
+            if t.clumps[i].1 <= now {
+                let (v, _) = t.clumps.swap_remove(i);
+                if t.free.len() < 24 {
+                    t.free.push(v);
+                }
+            } else {
+                i += 1;
+            }
+        }
         for clump in clumps {
             if t.clumps.len() >= 72 {
                 break;
             }
-            let Ok(v) = c.CreateSpriteVisual() else { continue };
+            let v = match t.free.pop() {
+                Some(v) => v,
+                None => match c.CreateSpriteVisual() {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+            };
             let d = clump.radius * 2.6 * t.scale;
             let _ = v.SetSize(Vector2 { X: d, Y: d });
             let _ = v.SetCenterPoint(Vector3 { X: d / 2.0, Y: d / 2.0, Z: 0.0 });
@@ -304,8 +364,8 @@ impl Seasons {
             if let Ok(ease) = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.4, Y: 0.0 }, Vector2 { X: 0.6, Y: 1.0 }) {
                 for (name, pick) in [(h!("Offset.X"), 0usize), (h!("Offset.Y"), 1usize), (h!("RotationAngleInDegrees"), 2usize)] {
                     if let Ok(a) = c.CreateScalarKeyFrameAnimation() {
-                        for i in 0..=8 {
-                            let tt = total * i as f32 / 8.0;
+                        for i in 0..=6 {
+                            let tt = total * i as f32 / 6.0;
                             let (cx, cy, ang) = clump.at(tt, floor_y);
                             let value = match pick {
                                 0 => (cx - clump.radius * 1.3) * t.scale,
@@ -326,9 +386,9 @@ impl Seasons {
                     let _ = v.StartAnimation(h!("Opacity"), &a);
                 }
             }
-            if t.root.Children().map(|ch| ch.InsertAtTop(&v)).is_ok() {
-                t.clumps.push((v, now + Duration::from_secs_f32(total + 0.1)));
-            }
+            // A reused visual is already in the tree; a new one joins it.
+            let _ = t.root.Children().map(|ch| ch.InsertAtTop(&v));
+            t.clumps.push((v, now + Duration::from_secs_f32(total + 0.1)));
         }
     }
 
@@ -360,6 +420,12 @@ impl Seasons {
         let Some((i, strength)) = hit else {
             return std::time::Instant::now() < t.busy_until;
         };
+        // A segment already bending does not restart its animation
+        // on every tick; the compositor finishes the spring.
+        if t.segments[i].touched_at.elapsed() < Duration::from_millis(TOUCH_RESTART_MS) {
+            return true;
+        }
+        t.segments[i].touched_at = std::time::Instant::now();
         let season = t.season;
         let scale = t.scale;
         let seg = &t.segments[i];
@@ -368,9 +434,9 @@ impl Seasons {
         let Ok(ease) = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.3, Y: 0.0 }, Vector2 { X: 0.4, Y: 1.0 }) else { return false };
         // Rotation about the segment's bottom centre: grass leans
         // away from the cursor, a leaf pile jumps and rustles back.
-        let (dur, keys): (f32, Vec<(f32, f32)>) = match season {
-            Season::Spring => (1.15, vec![(0.0, 0.0), (0.14, bend * 0.16), (0.42, bend * -0.05), (0.68, bend * 0.025), (1.0, 0.0)]),
-            _ => (0.95, vec![(0.0, 0.0), (0.16, bend * 0.22 + 1.4 * strength), (0.45, bend * -0.07), (0.72, bend * 0.03), (1.0, 0.0)]),
+        let (dur, keys): (f32, [(f32, f32); 5]) = match season {
+            Season::Spring => (1.15, [(0.0, 0.0), (0.14, bend * 0.16), (0.42, bend * -0.05), (0.68, bend * 0.025), (1.0, 0.0)]),
+            _ => (0.95, [(0.0, 0.0), (0.16, bend * 0.22 + 1.4 * strength), (0.45, bend * -0.07), (0.72, bend * 0.03), (1.0, 0.0)]),
         };
         if let Ok(a) = c.CreateScalarKeyFrameAnimation() {
             for (tt, deg) in &keys {
@@ -414,16 +480,23 @@ impl Seasons {
         let now = std::time::Instant::now();
         t.clumps.retain(|(_, until)| *until > now);
         let mut busy = !t.clumps.is_empty();
+        let scale = t.scale;
+        let mut painted = 0u64;
         for drift in &mut t.drifts {
             if drift.field.open() {
                 let still_open = drift.field.refill(dt, 0.055);
-                let (left, width) = (drift.left, drift.width);
-                let field = drift.field.clone();
-                let _ = drift.layer.paint(width, 170.0, t.scale, |p| corner(p, width, Season::Winter, left, quality, Some(&field)));
-                let _ = drift.layer.stretch();
-                busy = busy || still_open;
+                drift.dirty = true;
+                // Coalesced while settling; the final whole drift
+                // always paints, so no stale cut is left standing.
+                if Self::paint_drift(drift, scale, quality, !still_open) {
+                    painted += 1;
+                }
+                busy = busy || still_open || drift.dirty;
+            } else if drift.dirty && Self::paint_drift(drift, scale, quality, true) {
+                painted += 1;
             }
         }
+        t.repaints += painted;
         busy
     }
 }
@@ -454,12 +527,28 @@ fn throw_debris(gfx: &Rc<Gfx>, t: &mut Touch, items: &[Clump], floor_y: f32) {
     let Some(brush_layer) = &t.brush else { return };
     let c = &gfx.compositor;
     let now = std::time::Instant::now();
-    t.debris.retain(|(_, until)| *until > now);
+    let mut i = 0;
+    while i < t.debris.len() {
+        if t.debris[i].1 <= now {
+            let (v, _) = t.debris.swap_remove(i);
+            if t.free.len() < 16 {
+                t.free.push(v);
+            }
+        } else {
+            i += 1;
+        }
+    }
     for item in items {
         if t.debris.len() >= 64 {
             break;
         }
-        let Ok(v) = c.CreateSpriteVisual() else { continue };
+        let v = match t.free.pop() {
+            Some(v) => v,
+            None => match c.CreateSpriteVisual() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+        };
         let d = item.radius * 3.4 * t.scale;
         let _ = v.SetSize(Vector2 { X: d, Y: d });
         let _ = v.SetCenterPoint(Vector3 { X: d / 2.0, Y: d / 2.0, Z: 0.0 });
@@ -469,8 +558,8 @@ fn throw_debris(gfx: &Rc<Gfx>, t: &mut Touch, items: &[Clump], floor_y: f32) {
         if let Ok(ease) = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.4, Y: 0.0 }, Vector2 { X: 0.6, Y: 1.0 }) {
             for (name, pick) in [(h!("Offset.X"), 0usize), (h!("Offset.Y"), 1usize), (h!("RotationAngleInDegrees"), 2usize)] {
                 if let Ok(a) = c.CreateScalarKeyFrameAnimation() {
-                    for i in 0..=10 {
-                        let tt = total * i as f32 / 10.0;
+                    for i in 0..=8 {
+                        let tt = total * i as f32 / 8.0;
                         let (cx, cy, ang) = item.at(tt, floor_y);
                         // Flutter: leaves sway as they fall.
                         let flutter = (tt * 7.0 + item.angle_deg).sin() * 9.0 * (tt / total.max(0.1));
@@ -493,9 +582,8 @@ fn throw_debris(gfx: &Rc<Gfx>, t: &mut Touch, items: &[Clump], floor_y: f32) {
                 let _ = v.StartAnimation(h!("Opacity"), &a);
             }
         }
-        if t.root.Children().map(|ch| ch.InsertAtTop(&v)).is_ok() {
-            t.debris.push((v, now + Duration::from_secs_f32(total + 0.1)));
-        }
+        let _ = t.root.Children().map(|ch| ch.InsertAtTop(&v));
+        t.debris.push((v, now + Duration::from_secs_f32(total + 0.1)));
     }
 }
 
@@ -511,6 +599,7 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
     let mut trail: Option<WinterTrail> = None;
     let mut touch: Option<Touch> = None;
     let still = frame.run == RunState::Still;
+    let ps = paint_scale(scale, frame.cfg.quality);
     let (w, h) = (ctx.w, ctx.h);
     let px = |u: f32| u * scale;
 
@@ -520,7 +609,7 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
         }
     }
     if season == Season::Summer && frame.cfg.piles {
-        let (sun, mut layers) = sun(gfx, w, scale, still)?;
+        let (sun, mut layers) = sun(gfx, w, scale, ps, still)?;
         root.Children()?.InsertAtTop(&sun)?;
         keep.append(&mut layers);
     }
@@ -544,7 +633,7 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
                 // Segments are GPU surfaces; blades and leaves inside
                 // them are never touched by the CPU after painting.
                 let base = gfx.layer()?;
-                base.paint(width, 170.0, scale, |p| corner_base(p, width, season, left, quality))?;
+                base.paint(width, 170.0, ps, |p| corner_base(p, width, season, left, quality))?;
                 base.stretch()?;
                 base.visual.SetOffset(Vector3 { X: px(x0), Y: px(h - 170.0), Z: 0.0 })?;
                 base.visual.SetSize(Vector2 { X: px(width), Y: px(170.0) })?;
@@ -557,28 +646,29 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
                 for i in 0..segs {
                     let sx = i as f32 * seg_w;
                     let layer = gfx.layer()?;
-                    layer.paint(seg_w + 24.0, 170.0, scale, |p| {
-                        p.inner(rect(-sx + 12.0, 0.0, width, 170.0), |p| {
-                            corner_top(p, width, season, left, quality, (sx - 14.0, sx + seg_w + 14.0));
+                    layer.paint(seg_w + 16.0, 170.0, ps, |p| {
+                        p.inner(rect(-sx + 8.0, 0.0, width, 170.0), |p| {
+                            corner_top(p, width, season, left, quality, (sx - 9.0, sx + seg_w + 9.0));
                         });
                     })?;
                     layer.stretch()?;
-                    layer.visual.SetOffset(Vector3 { X: px(x0 + sx - 12.0), Y: px(h - 170.0), Z: 0.0 })?;
-                    layer.visual.SetSize(Vector2 { X: px(seg_w + 24.0), Y: px(170.0) })?;
-                    layer.visual.SetCenterPoint(Vector3 { X: px(seg_w / 2.0 + 12.0), Y: px(170.0), Z: 0.0 })?;
+                    layer.visual.SetOffset(Vector3 { X: px(x0 + sx - 8.0), Y: px(h - 170.0), Z: 0.0 })?;
+                    layer.visual.SetSize(Vector2 { X: px(seg_w + 16.0), Y: px(170.0) })?;
+                    layer.visual.SetCenterPoint(Vector3 { X: px(seg_w / 2.0 + 8.0), Y: px(170.0), Z: 0.0 })?;
                     grow(&layer.visual.cast()?, frame, still)?;
                     if !still {
                         sway_seg(&layer.visual.cast()?, i as f32 / segs as f32 + if left { 0.0 } else { 0.37 }, season)?;
                     }
                     root.Children()?.InsertAtTop(&layer.visual)?;
-                    let t = touch.get_or_insert_with(|| Touch { root: root.clone(), segments: vec![], debris: vec![], brush: None, scale, h, season, busy_until: std::time::Instant::now() });
-                    t.segments.push(Segment { visual: layer.visual.clone(), x: x0 + sx, width: seg_w });
+                    let t =
+                        touch.get_or_insert_with(|| Touch { root: root.clone(), segments: vec![], debris: vec![], free: vec![], brush: None, scale, h, season, busy_until: std::time::Instant::now() });
+                    t.segments.push(Segment { visual: layer.visual.clone(), x: x0 + sx, width: seg_w, touched_at: std::time::Instant::now() - Duration::from_secs(1) });
                     keep.push(layer);
                 }
                 continue;
             }
             let layer = gfx.layer()?;
-            layer.paint(width, 170.0, scale, |p| corner(p, width, season, left, quality, None))?;
+            layer.paint(width, 170.0, ps, |p| corner(p, width, season, left, quality, None))?;
             layer.stretch()?;
             layer.visual.SetOffset(Vector3 { X: px(x0), Y: px(h - 170.0), Z: 0.0 })?;
             layer.visual.SetSize(Vector2 { X: px(width), Y: px(170.0) })?;
@@ -586,8 +676,8 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
             grow(&layer.visual.cast()?, frame, still)?;
             root.Children()?.InsertAtTop(&layer.visual)?;
             if season == Season::Winter {
-                let t = trail.get_or_insert_with(|| WinterTrail { root: root.clone(), drifts: vec![], clumps: vec![], clump_brush: None, scale, h });
-                t.drifts.push(Drift { left, width, field: SnowField::new(96), layer });
+                let t = trail.get_or_insert_with(|| WinterTrail { repaints: 0, cuts: 0, root: root.clone(), drifts: vec![], clumps: vec![], free: vec![], clump_brush: None, scale, h });
+                t.drifts.push(Drift { left, width, field: SnowField::new(96), layer, dirty: false, painted_at: std::time::Instant::now() });
             } else {
                 keep.push(layer);
             }
@@ -608,8 +698,7 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
 
     let mut particles = 0;
     if frame.cfg.particles && !still {
-        let counts = counts_for_quality(frame.cfg.intensity, frame.cfg.quality, m.w, m.h);
-        particles = total(counts);
+        let counts = counts_at(frame.cfg.intensity, frame.cfg.quality, m.w, m.h, scale);
         let colors = particle_colors(season);
         let mut sprites = vec![];
         // Painted variants, shared by the pool: each is its own
@@ -619,7 +708,7 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
             let col = colors[variant % colors.len()];
             let evening = frame.evening;
             let quality = frame.cfg.quality;
-            l.paint(36.0, 36.0, scale, |p| sprite(p, season, col, evening, variant, quality))?;
+            l.paint(36.0, 36.0, scale.min(1.25), |p| sprite(p, season, col, evening, variant, quality))?;
             l.stretch()?;
             sprites.push(l);
         }
@@ -627,12 +716,24 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
         let mut n = 0u32;
         for (layer, count) in counts.iter().enumerate() {
             let style = particle_style(season, layer);
+            // One container per depth layer carries the wind gust for
+            // the whole layer: three animations, not one per particle.
+            // Each particle keeps its own sway from `falling`.
+            let layer_root = c.CreateContainerVisual()?;
+            wind_x(&layer_root.cast()?, 0.0, layer, layer as f32 * 0.37, scale)?;
+            pool.Children()?.InsertAtTop(&layer_root)?;
             for _ in 0..*count {
                 n += 1;
                 let seed = n * 31 + layer as u32 * 101;
                 let look = flake_look(seed, frame.cfg.quality);
                 let kind = flake_kind(layer, seed, frame.cfg.quality);
                 let (fx, fp, fs, fv) = (spread(seed), spread(seed + 1), look.size_share, look.speed_share);
+                let firefly = season == Season::Summer && frame.evening;
+                // Invisible fireflies are never built at all.
+                if firefly && fv > 0.45 {
+                    continue;
+                }
+                particles += 1;
                 let size = (style.size.0 + (style.size.1 - style.size.0) * fs)
                     * if kind == FlakeKind::Bokeh {
                         2.6
@@ -654,35 +755,26 @@ fn build(gfx: &Rc<Gfx>, m: &Monitor, scale: f32, ctx: Ctx, frame: &Frame, season
                         FlakeKind::Crystal => 2,
                         FlakeKind::Bokeh => 3,
                     };
-                    let pool: Vec<usize> = (0..sprites.len()).filter(|i| i % 4 == want).collect();
-                    if pool.is_empty() {
-                        look.variant % sprites.len()
-                    } else {
-                        pool[look.variant % pool.len()]
-                    }
+                    // Variants of this kind are want, want+4, ...;
+                    // pick between them by arithmetic, no allocation.
+                    let kinds = (sprites.len() / 4).max(1);
+                    want + 4 * ((look.variant / 4) % kinds)
                 } else {
                     look.variant % sprites.len()
                 };
                 v.SetBrush(sprites[sprite_idx].brush())?;
-                pool.Children()?.InsertAtTop(&v)?;
-                let firefly = season == Season::Summer && frame.evening;
+                layer_root.Children()?.InsertAtTop(&v)?;
                 // Fireflies: fewer of them, slower, wandering more,
                 // and breathing by size so the fall's own fade at
                 // the ends of the screen stays honest.
                 let speed = (style.speed.0 + (style.speed.1 - style.speed.0) * fv) * if firefly { 0.4 } else { 1.0 };
-                let opacity = style.opacity * if firefly && fv > 0.45 { 0.0 } else { 1.0 };
+                let opacity = style.opacity;
                 let secs = (h + 60.0) / speed.max(1.0);
                 falling(&v.cast()?, px(fx * w), px(-30.0), px(h + 20.0), secs, fp, px(style.sway * if firefly { 1.7 } else { 1.0 }), 3.0 + 3.0 * fs, style.spin, opacity)?;
-                if !still {
-                    // Wind gusts lean the whole layer together, near
-                    // things most: one slow compositor cycle sampled
-                    // from the core gust curve, replacing plain sway.
-                    wind_x(&v.cast()?, px(fx * w), layer, fp, scale)?;
-                }
                 if matches!(season, Season::Spring | Season::Autumn) && layer > 0 {
                     tumble(&v.cast()?, 1.4 + 2.2 * fs, fp)?;
                 }
-                if firefly && opacity > 0.0 {
+                if firefly {
                     twinkle(&v.cast()?, 1.6 + 1.8 * fs, fp)?;
                 }
             }
@@ -797,7 +889,7 @@ fn twinkle(v: &Visual, secs: f32, phase: f32) -> Result<()> {
 /// Four thin gradient sprites; no full-screen surface is ever made.
 fn tint_edges(gfx: &Gfx, w: f32, h: f32, scale: f32, col: Color) -> Result<Vec<SpriteVisual>> {
     let c = &gfx.compositor;
-    let depth = 110.0 * scale;
+    let depth = 76.0 * scale;
     let mut out = vec![];
     // (offset, size, gradient start, gradient end)
     let edges = [
@@ -810,7 +902,7 @@ fn tint_edges(gfx: &Gfx, w: f32, h: f32, scale: f32, col: Color) -> Result<Vec<S
         let brush = c.CreateLinearGradientBrush()?;
         brush.SetStartPoint(Vector2 { X: from.0, Y: from.1 })?;
         brush.SetEndPoint(Vector2 { X: to.0, Y: to.1 })?;
-        for (at, a) in [(0.0, 0.20), (1.0, 0.0)] {
+        for (at, a) in [(0.0, 0.25), (1.0, 0.0)] {
             brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col.alpha(a)))?)?;
         }
         let v = c.CreateSpriteVisual()?;
@@ -826,12 +918,12 @@ fn tint_edges(gfx: &Gfx, w: f32, h: f32, scale: f32, col: Color) -> Result<Vec<S
 /// anywhere, irregular rays layered until their edges dissolve,
 /// faint lens orbs down the diagonal, breathing slowly. Still mode
 /// stands as painted.
-fn sun(gfx: &Rc<Gfx>, w: f32, scale: f32, still: bool) -> Result<(ContainerVisual, Vec<PaintLayer>)> {
+fn sun(gfx: &Rc<Gfx>, w: f32, scale: f32, ps: f32, still: bool) -> Result<(ContainerVisual, Vec<PaintLayer>)> {
     let c = &gfx.compositor;
     let root = c.CreateContainerVisual()?;
     let (cx, cy) = ((w - 84.0) * scale, 76.0 * scale);
     let rays = gfx.layer()?;
-    rays.paint(680.0, 680.0, scale, |p| {
+    rays.paint(680.0, 680.0, ps, |p| {
         // Each ray is three nested wedges, widest faintest, so the
         // edge is a gradient, never a line.
         for ray in sun_rays(0x5017, Quality::Full) {
@@ -870,7 +962,7 @@ fn sun(gfx: &Rc<Gfx>, w: f32, scale: f32, still: bool) -> Result<(ContainerVisua
     root.Children()?.InsertAtTop(&glow)?;
     // Lens orbs down the diagonal toward screen centre, very faint.
     let orbs = gfx.layer()?;
-    orbs.paint(560.0, 420.0, scale, |p| {
+    orbs.paint(560.0, 420.0, ps, |p| {
         for (i, (fx, fy, r)) in [(0.82, 0.16, 26.0), (0.66, 0.30, 15.0), (0.52, 0.44, 34.0), (0.36, 0.60, 12.0), (0.22, 0.74, 20.0)].iter().enumerate() {
             let col = [rgb(0xffe9a8), rgb(0xb8e0c8), rgb(0xffc7dd), rgb(0xa8d8f0), rgb(0xffe9a8)][i];
             p.soft_ellipse(560.0 * fx, 420.0 * fy, *r, *r, col.alpha(0.20));
@@ -1190,7 +1282,7 @@ fn drift_glints(gfx: &Rc<Gfx>, w: f32, h: f32, scale: f32, frame: &Frame) -> Res
     layer.stretch()?;
     let mut out = vec![];
     for (left, seed) in [(true, 0xD21F7u32), (false, 0xBEEF1u32)] {
-        for g in glints(seed, 9) {
+        for g in glints(seed, 7) {
             let height = drift_height(g.u, seed, 1.0);
             if height < 16.0 {
                 continue;
@@ -1237,7 +1329,7 @@ fn gust_streaks(gfx: &Rc<Gfx>, w: f32, h: f32, scale: f32) -> Result<(Vec<Sprite
     })?;
     layer.stretch()?;
     let mut out = vec![];
-    for (i, st) in streaks(0x57EA, 10, Quality::Full).iter().enumerate() {
+    for (i, st) in streaks(0x57EA, 8, Quality::Full).iter().enumerate() {
         let v = c.CreateSpriteVisual()?;
         let (vw, vh) = (st.len * 1.9 * scale, 24.0 * scale);
         v.SetSize(Vector2 { X: vw, Y: vh })?;
@@ -1751,7 +1843,7 @@ fn snowman(gfx: &Rc<Gfx>, w: f32, h: f32, scale: f32, frame: &Frame, room_l: f32
         (12.0, h - 72.0)
     };
     let layer = gfx.layer()?;
-    layer.paint(sw, sh, scale, |p| {
+    layer.paint(sw, sh, paint_scale(scale, frame.cfg.quality), |p| {
         // Volume and lighting: each ball is a vertical gradient
         // (lit top, blue-shaded underside) with a soft shadow side,
         // a bright rim on the lit side and a ground shadow.
