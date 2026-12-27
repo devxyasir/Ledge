@@ -382,6 +382,24 @@ pub enum GameAct {
     SudokuUndo,
     SudokuHint,
     SudokuNew(ledge_games::SudokuDifficulty),
+    /// Open Runner from the hub.
+    Runner,
+    /// Jump, or start the run.
+    RunnerJump,
+    /// Open Bubble Shooter level select from the hub.
+    Bubble,
+    /// Start (or replay) a Bubble Shooter level, 1-based.
+    BubbleLevel(u32),
+    /// Continue the saved Bubble Shooter level.
+    BubbleContinue,
+    /// Fire the loaded bubble at the current aim.
+    BubbleShoot,
+    /// Swap loaded and next bubble.
+    BubbleSwap,
+    /// Aim step from the keyboard, milliradians.
+    BubbleAim(i32),
+    /// Back to Bubble Shooter level select.
+    BubbleLevels,
     /// Back to the hub.
     Hub,
     /// How to play, for the open game or the hub.
@@ -407,6 +425,11 @@ pub enum GameScreen {
     Hub,
     TicTacToe,
     Sudoku,
+    Runner,
+    /// Bubble Shooter level select.
+    Bubble,
+    /// A Bubble Shooter level in play.
+    BubblePlay,
     Help,
 }
 
@@ -439,6 +462,36 @@ pub struct GamesUi {
     /// When the Sudoku timer last counted, so pauses never count.
     pub sudoku_clock: Option<std::time::Instant>,
     pub sudoku_seed: u64,
+    /// The Runner run; rules in ledge-games.
+    pub runner: ledge_games::RunnerGame,
+    /// When the last Runner frame stepped, for real elapsed time.
+    pub runner_clock: Option<std::time::Instant>,
+    pub runner_seed: u64,
+    /// The last run beat the best score.
+    pub runner_new_best: bool,
+    /// The Bubble Shooter level, made when first opened.
+    pub bubble: Option<ledge_games::BubbleGame>,
+    /// Aim in radians from straight up; mouse and keys move it.
+    pub bubble_aim: f32,
+    /// When the last Bubble frame stepped, for real elapsed time.
+    pub bubble_clock: Option<std::time::Instant>,
+    pub bubble_seed: u64,
+    /// Pop shards and falling bubbles, in board units.
+    pub bubble_fx: Vec<BubbleFx>,
+}
+
+/// One Bubble Shooter effect: a shatter shard or a falling bubble.
+/// Painted from its age, so no per-frame state needs storing.
+#[derive(Clone, Copy, Debug)]
+pub struct BubbleFx {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub colour: u8,
+    /// True: a whole bubble falling. False: a pop shard.
+    pub falling: bool,
+    pub born: std::time::Instant,
 }
 impl Default for GamesUi {
     fn default() -> Self {
@@ -459,6 +512,15 @@ impl Default for GamesUi {
             sudoku_flash: None,
             sudoku_clock: None,
             sudoku_seed: 0,
+            runner: ledge_games::RunnerGame::default(),
+            runner_clock: None,
+            runner_seed: 0,
+            runner_new_best: false,
+            bubble: None,
+            bubble_aim: 0.0,
+            bubble_clock: None,
+            bubble_seed: 0,
+            bubble_fx: Vec::new(),
         }
     }
 }

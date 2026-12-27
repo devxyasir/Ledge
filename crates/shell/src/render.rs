@@ -179,6 +179,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.games.sudoku = Some(game);
             What::Games
         }
+        "games-runner" => {
+            st.games.screen = GameScreen::Runner;
+            st.games.loaded = true;
+            st.games.save.runner_stats.best = 412;
+            let mut game = ledge_games::RunnerGame::new(42);
+            game.jump();
+            for _ in 0..46 {
+                game.step(0.016, false);
+            }
+            st.games.runner = game;
+            What::Games
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
