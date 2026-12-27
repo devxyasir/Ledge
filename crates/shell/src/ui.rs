@@ -34,6 +34,11 @@ pub mod g {
     pub const UNPIN: char = '\u{E77A}';
     pub const CLOSE: char = '\u{E711}';
     pub const CHECK: char = '\u{E73E}';
+    pub const EYE: char = '\u{E890}';
+    pub const PLANE: char = '\u{E709}';
+    pub const HOTSPOT: char = '\u{E704}';
+    pub const VPN: char = '\u{E72E}';
+    pub const PROJECT: char = '\u{E7F4}';
     pub const RIGHT: char = '\u{E76C}';
     pub const LEFT: char = '\u{E76B}';
     pub const DOWN: char = '\u{E70D}';
@@ -335,7 +340,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
-        let secret = f == Field::WifiPassword;
+        let secret = f == Field::WifiPassword && !self.st.wifi_show_password;
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
         let shown = mask(t.text.clone());
         if shown.is_empty() {

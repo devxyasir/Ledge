@@ -10,23 +10,8 @@ use windows::Networking::Connectivity::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::WiFi::*;
 
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Wifi {
-    pub ssid: String,
-    /// 0–100.
-    pub signal: u32,
-    pub secure: bool,
-    pub known: bool,
-    pub connected: bool,
-    /// What Windows calls it; not always the name of the network.
-    pub profile: String,
-}
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Bluetooth {
-    pub name: String,
-    pub connected: bool,
-    pub battery: Option<u8>,
-}
+pub use ledge_core::bluetooth::Device as Bluetooth;
+pub use ledge_core::wifi::{Network as Wifi, Security};
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Net {
     pub online: bool,
@@ -43,7 +28,12 @@ pub struct Net {
     pub blocked: bool,
     /// The network that could not be joined last time.
     pub failed: Option<String>,
+    /// Message key for the last Wi-Fi failure, shown in the panel.
+    pub error: Option<String>,
     pub devices: Vec<Bluetooth>,
+    /// Mobile hotspot: None when Windows offers no tethering here.
+    pub hotspot: Option<bool>,
+    pub bt_error: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -52,10 +42,17 @@ pub enum Cmd {
     Scan,
     WifiPower(bool),
     BluetoothPower(bool),
-    Connect(String, Option<String>),
+    /// SSID, password when typed, join automatically.
+    Connect(String, Option<String>, bool),
+    /// Forget a saved profile by its Windows profile name.
+    Forget(String),
     /// See whether joining this network has worked; so many looks are left.
     Check(String, u8),
     Disconnect,
+    BtPair(String),
+    BtConnect(String, bool),
+    BtRemove(String),
+    Hotspot(bool),
 }
 
 fn radio(kind: RadioKind) -> Option<Radio> {
@@ -115,64 +112,118 @@ impl Wlan {
                 if ssid.is_empty() {
                     continue;
                 }
-                let w = Wifi {
+                let secure = n.bSecurityEnabled.as_bool();
+                out.push(Wifi {
                     ssid,
                     signal: n.wlanSignalQuality,
-                    secure: n.bSecurityEnabled.as_bool(),
+                    secure,
                     known: n.dwFlags & 2 != 0,
                     connected: n.dwFlags & 1 != 0,
                     profile: crate::util::text(&n.strProfileName),
-                };
-                match out.iter_mut().find(|o| o.ssid == w.ssid) {
-                    Some(o) => {
-                        o.signal = o.signal.max(w.signal);
-                        o.known |= w.known;
-                        // Two different ones can have the same name. Better to ask for a password in vain.
-                        o.secure |= w.secure;
-                        if o.profile.is_empty() {
-                            o.profile = w.profile;
-                        }
-                        o.connected |= w.connected;
-                    }
-                    None => out.push(w),
-                }
+                    security: Security::from_auth_cipher(n.dot11DefaultAuthAlgorithm.0, n.dot11DefaultCipherAlgorithm.0, secure),
+                    ..Default::default()
+                });
             }
             WlanFreeMemory(l as _);
-            out.sort_by_key(|w| (!w.connected, !w.known, std::cmp::Reverse(w.signal)));
+            let mut out = ledge_core::wifi::merge(out);
+            for w in &mut out {
+                if let Some(freq) = self.strongest_freq(&w.ssid, w.secure) {
+                    (w.band, w.channel) = ledge_core::wifi::band_channel(freq);
+                }
+                if w.known && !w.profile.is_empty() {
+                    w.auto = self.profile_xml(&w.profile).is_some_and(|xml| ledge_core::wifi::profile_auto(&xml));
+                }
+                if w.connected {
+                    w.ip = local_ip();
+                }
+            }
             Ok(out)
         }
     }
-    /// `true` when a new password is being tried.
-    fn connect(&self, ssid: &str, password: Option<&str>) -> bool {
-        let list = self.list().unwrap_or_default();
-        // Gone since the list was shown.
-        let Some(w) = list.iter().find(|w| w.ssid == ssid) else { return false };
-        let save = |xml: String, replace: bool| unsafe {
-            let mut why = 0;
-            WlanSetProfile(self.handle, &self.interface, 0, &HSTRING::from(xml), None, replace, None, &mut why);
-        };
-        let name = match password {
-            Some(p) => {
-                save(profile(ssid, p), true);
-                ssid
-            }
-            None if w.known => &w.profile,
-            None if !w.secure => {
-                save(profile(ssid, ""), false);
-                ssid
-            }
-            None => return false,
-        };
-        let name = HSTRING::from(name);
-        let c = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(name.as_ptr()), dot11BssType: dot11_BSS_type_any, ..Default::default() };
-        unsafe { WlanConnect(self.handle, &self.interface, &c, None) };
-        password.is_some()
-    }
-    fn forget(&self, profile: &str) {
+    /// Centre frequency of the strongest access point with this name.
+    fn strongest_freq(&self, ssid: &str, secure: bool) -> Option<u32> {
         unsafe {
-            WlanDeleteProfile(self.handle, &self.interface, &HSTRING::from(profile), None);
+            let mut dot = DOT11_SSID::default();
+            let bytes = ssid.as_bytes();
+            dot.uSSIDLength = bytes.len().min(32) as u32;
+            dot.ucSSID[..dot.uSSIDLength as usize].copy_from_slice(&bytes[..dot.uSSIDLength as usize]);
+            let mut l = std::ptr::null_mut();
+            if WlanGetNetworkBssList(self.handle, &self.interface, Some(&dot), dot11_BSS_type_any, secure, None, &mut l) != 0 || l.is_null() {
+                return None;
+            }
+            let best = std::slice::from_raw_parts((*l).wlanBssEntries.as_ptr(), (*l).dwNumberOfItems as usize).iter().max_by_key(|e| e.uLinkQuality).map(|e| e.ulChCenterFrequency);
+            WlanFreeMemory(l as _);
+            best
         }
     }
+    /// A saved profile's XML. It can hold a protected key, so it is only
+    /// read for the join mode and written back unchanged apart from that.
+    fn profile_xml(&self, profile: &str) -> Option<String> {
+        unsafe {
+            let mut xml = PWSTR::null();
+            if WlanGetProfile(self.handle, &self.interface, &HSTRING::from(profile), None, &mut xml, None, None) != 0 || xml.is_null() {
+                return None;
+            }
+            let text = xml.to_string().ok();
+            WlanFreeMemory(xml.as_ptr() as _);
+            text
+        }
+    }
+    fn set_profile(&self, xml: &str, replace: bool) -> u32 {
+        unsafe {
+            let mut why = 0;
+            WlanSetProfile(self.handle, &self.interface, 0, &HSTRING::from(xml), None, replace, None, &mut why)
+        }
+    }
+    /// Ok(true): a new password is being tried, so watch whether it joins.
+    /// Err: a WLAN error code for a clear message.
+    fn connect(&self, ssid: &str, password: Option<&str>, auto: bool) -> std::result::Result<bool, u32> {
+        let list = self.list().unwrap_or_default();
+        let Some(w) = list.iter().find(|w| w.ssid == ssid) else { return Err(1168) };
+        let name = match password {
+            Some(p) => {
+                let r = self.set_profile(&ledge_core::wifi::profile_xml(ssid, p, auto, w.security), true);
+                if r != 0 {
+                    return Err(r);
+                }
+                ssid.to_string()
+            }
+            None if w.known => {
+                // Honour the checkbox on the saved profile too.
+                if w.auto != auto {
+                    if let Some(xml) = self.profile_xml(&w.profile) {
+                        self.set_profile(&ledge_core::wifi::with_auto(&xml, auto), true);
+                    }
+                }
+                w.profile.clone()
+            }
+            None if !w.secure => {
+                let r = self.set_profile(&ledge_core::wifi::profile_xml(ssid, "", auto, w.security), false);
+                if r != 0 {
+                    return Err(r);
+                }
+                ssid.to_string()
+            }
+            None => return Err(87),
+        };
+        let name = HSTRING::from(name.as_str());
+        let c = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(name.as_ptr()), dot11BssType: dot11_BSS_type_any, ..Default::default() };
+        let r = unsafe { WlanConnect(self.handle, &self.interface, &c, None) };
+        if r != 0 {
+            return Err(r);
+        }
+        Ok(password.is_some())
+    }
+    fn forget(&self, profile: &str) -> u32 {
+        unsafe { WlanDeleteProfile(self.handle, &self.interface, &HSTRING::from(profile), None) }
+    }
+}
+/// The address Windows would use to reach the internet, without sending
+/// anything: connecting a UDP socket only picks the local end.
+fn local_ip() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
 }
 impl Drop for Wlan {
     fn drop(&mut self) {
@@ -181,41 +232,29 @@ impl Drop for Wlan {
         }
     }
 }
-fn profile(ssid: &str, password: &str) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-    let security = if password.is_empty() {
-        "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_string()
-    } else {
-        format!("<authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(password))
-    };
-    // Anybody can put up an open network with the same name, so those are never joined unasked.
-    let mode = if password.is_empty() { "manual" } else { "auto" };
-    let s = esc(ssid);
-    format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{s}</name><SSIDConfig><SSID><name>{s}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>{mode}</connectionMode><MSM><security>{security}</security></MSM></WLANProfile>")
-}
-
-fn paired() -> Vec<Bluetooth> {
+fn devices() -> Vec<Bluetooth> {
     const CONNECTED: &HSTRING = h!("System.Devices.Aep.IsConnected");
     const BATTERY: &HSTRING = h!("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2");
-    let ask = |selector: Result<HSTRING>| -> Result<Vec<Bluetooth>> {
+    let ask = |selector: Result<HSTRING>, paired: bool, le: bool| -> Result<Vec<Bluetooth>> {
         let props: windows_collections::IIterable<HSTRING> = vec![CONNECTED.clone()].into();
         let all = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector?, &props)?.join()?;
         Ok(all
             .into_iter()
             .filter_map(|d| {
                 let on = d.Properties().ok()?.Lookup(CONNECTED).ok().and_then(|v| v.cast::<windows::Foundation::IReference<bool>>().ok()?.Value().ok()).unwrap_or(false);
-                Some(Bluetooth { name: d.Name().ok()?.to_string(), connected: on, battery: None })
+                Some(Bluetooth { id: d.Id().ok()?.to_string(), name: d.Name().ok()?.to_string(), connected: on, paired, le, battery: None })
             })
             .collect())
     };
-    let mut out = ask(BluetoothDevice::GetDeviceSelectorFromPairingState(true)).unwrap_or_default();
-    for d in ask(BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)).unwrap_or_default() {
-        match out.iter_mut().find(|o| o.name == d.name) {
-            Some(o) => o.connected |= d.connected,
-            None => out.push(d),
-        }
-    }
-    // Battery levels hang on a driver-level device with a similar name.
+    let mut out = ask(BluetoothDevice::GetDeviceSelectorFromPairingState(true), true, false).unwrap_or_default();
+    out.extend(ask(BluetoothLEDevice::GetDeviceSelectorFromPairingState(true), true, true).unwrap_or_default());
+    // Nearby unpaired devices, for the add-device flow. Named ones only,
+    // capped: a busy street should not flood the panel.
+    let mut near = ask(BluetoothLEDevice::GetDeviceSelectorFromPairingState(false), false, true).unwrap_or_default();
+    near.extend(ask(BluetoothDevice::GetDeviceSelectorFromPairingState(false), false, false).unwrap_or_default());
+    near.retain(|d| !d.name.trim().is_empty());
+    near.truncate(12);
+    out.extend(near);
     if out.iter().any(|d| d.connected) {
         let levels = || -> Result<Vec<(String, u8)>> {
             let props: windows_collections::IIterable<HSTRING> = vec![BATTERY.clone()].into();
@@ -234,9 +273,36 @@ fn paired() -> Vec<Bluetooth> {
             }
         }
     }
-    out.retain(|d| !d.name.is_empty());
-    out.sort_by_key(|d| (!d.connected, d.name.to_lowercase()));
-    out
+    ledge_core::bluetooth::merge(out)
+}
+
+fn bt_pair(id: &str) -> bool {
+    let Ok(info) = DeviceInformation::CreateFromIdAsync(&HSTRING::from(id)).and_then(|a| a.join()) else { return false };
+    // PairAsync shows the Windows pairing prompt when one is needed.
+    info.Pairing().and_then(|p| p.PairAsync()).and_then(|a| a.join()).is_ok_and(|r| r.Status().is_ok_and(|s| s == DevicePairingResultStatus::Paired))
+}
+fn bt_remove(id: &str) -> bool {
+    let Ok(info) = DeviceInformation::CreateFromIdAsync(&HSTRING::from(id)).and_then(|a| a.join()) else { return false };
+    info.Pairing().and_then(|p| p.UnpairAsync()).and_then(|a| a.join()).is_ok_and(|r| r.Status().is_ok_and(|s| s == DeviceUnpairingResultStatus::Unpaired))
+}
+/// Asking for the device's services is what makes Windows connect to it.
+/// There is no public API to disconnect a system Bluetooth device, so the
+/// panel says so and links to Windows settings instead of pretending.
+fn bt_connect(id: &str, le: bool) -> bool {
+    if le {
+        BluetoothLEDevice::FromIdAsync(&HSTRING::from(id)).and_then(|a| a.join()).and_then(|d| d.GetGattServicesAsync()).and_then(|a| a.join()).is_ok()
+    } else {
+        BluetoothDevice::FromIdAsync(&HSTRING::from(id)).and_then(|a| a.join()).and_then(|d| d.GetRfcommServicesAsync()).and_then(|a| a.join()).is_ok()
+    }
+}
+
+fn hotspot_manager() -> Option<windows::Networking::NetworkOperators::NetworkOperatorTetheringManager> {
+    let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
+    windows::Networking::NetworkOperators::NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile).ok()
+}
+fn hotspot_on() -> Option<bool> {
+    use windows::Networking::NetworkOperators::TetheringOperationalState;
+    hotspot_manager()?.TetheringOperationalState().ok().map(|s| s == TetheringOperationalState::On)
 }
 
 pub fn start(post: Post<Net>) -> Sender<Cmd> {
@@ -265,14 +331,36 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         loop {
             let scan = matches!(cmd, Cmd::Scan);
             match cmd {
-                Cmd::WifiPower(on) => power(RadioKind::WiFi, on),
+                Cmd::WifiPower(on) => {
+                    power(RadioKind::WiFi, on);
+                    later(&own, 1200, Cmd::Scan);
+                }
                 Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
-                Cmd::Connect(ssid, pw) => {
+                Cmd::Connect(ssid, pw, auto) => {
                     net.failed = None;
-                    if Wlan::open().is_some_and(|w| w.connect(&ssid, pw.as_deref())) {
-                        later(&own, 1500, Cmd::Check(ssid, 10));
+                    net.error = None;
+                    match Wlan::open().map(|w| w.connect(&ssid, pw.as_deref(), auto)) {
+                        Some(Ok(true)) => later(&own, 1500, Cmd::Check(ssid, 10)),
+                        Some(Ok(false)) => {}
+                        Some(Err(code)) => {
+                            net.failed = Some(ssid);
+                            net.error = Some(ledge_core::wifi::error_key(code).into());
+                        }
+                        None => {
+                            net.failed = Some(ssid);
+                            net.error = Some(ledge_core::wifi::error_key(5).into());
+                        }
                     }
                     later(&own, 2500, Cmd::Scan);
+                }
+                Cmd::Forget(profile) => {
+                    if let Some(w) = Wlan::open() {
+                        let r = w.forget(&profile);
+                        if r != 0 {
+                            net.error = Some(ledge_core::wifi::error_key(r).into());
+                        }
+                    }
+                    later(&own, 600, Cmd::Scan);
                 }
                 Cmd::Check(ssid, left) => {
                     if let Some(w) = Wlan::open() {
@@ -285,6 +373,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                             // A wrong password must not stay, or nobody would be asked for the right one.
                             w.forget(&ssid);
                             net.failed = Some(ssid);
+                            net.error = Some(ledge_core::wifi::error_key(0).into());
                             later(&own, 0, Cmd::Scan);
                         }
                     }
@@ -293,9 +382,30 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                     if let Some(w) = Wlan::open() {
                         WlanDisconnect(w.handle, &w.interface, None);
                     }
+                    later(&own, 800, Cmd::Scan);
                 },
+                Cmd::BtPair(id) => {
+                    net.bt_error = if bt_pair(&id) { None } else { Some("Pairing did not finish. Put the device in pairing mode and try again".into()) };
+                    later(&own, 800, Cmd::Scan);
+                }
+                Cmd::BtConnect(id, le) => {
+                    net.bt_error = if bt_connect(&id, le) { None } else { Some("Could not connect. Make sure the device is on and nearby".into()) };
+                    later(&own, 1200, Cmd::Scan);
+                }
+                Cmd::BtRemove(id) => {
+                    net.bt_error = if bt_remove(&id) { None } else { Some("Windows did not remove the device".into()) };
+                    later(&own, 800, Cmd::Scan);
+                }
+                Cmd::Hotspot(on) => {
+                    if let Some(m) = hotspot_manager() {
+                        let r = if on { m.StartTetheringAsync() } else { m.StopTetheringAsync() };
+                        let _ = r.and_then(|a| a.join());
+                    }
+                    later(&own, 1000, Cmd::Refresh);
+                }
                 _ => {}
             }
+            net.hotspot = hotspot_on();
             status(&mut net);
             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
             (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
@@ -307,7 +417,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                         Err(e) => net.blocked = e == ERROR_ACCESS_DENIED.0,
                     }
                 }
-                net.devices = if net.bluetooth == Some(true) { paired() } else { vec![] };
+                net.devices = if net.bluetooth == Some(true) { devices() } else { vec![] };
             }
             if last.as_ref() != Some(&net) {
                 last = Some(net.clone());
@@ -327,15 +437,4 @@ fn later(tx: &Sender<Cmd>, ms: u64, c: Cmd) {
         std::thread::sleep(Duration::from_millis(ms));
         let _ = tx.send(c);
     });
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn names_cannot_break_the_profile() {
-        let p = super::profile("a<b>&\"c", "p&<w");
-        assert!(p.contains("<name>a&lt;b&gt;&amp;&quot;c</name>") && p.contains("<keyMaterial>p&amp;&lt;w</keyMaterial>"));
-        let open = super::profile("open", "");
-        assert!(!open.contains("sharedKey") && open.contains(">manual<") && p.contains(">auto<"));
-    }
 }
